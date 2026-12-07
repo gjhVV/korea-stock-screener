@@ -24,6 +24,12 @@ on:
           - "KOSPI"
           - "KOSDAQ"
 
+      resume:
+        description: "이전 검색 이어서 진행"
+        required: true
+        default: true
+        type: boolean
+
 permissions:
   contents: write
 
@@ -60,13 +66,21 @@ jobs:
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          RESUME: ${{ inputs.resume }}
         run: |
+          if [ "$RESUME" = "true" ]; then
+            RESUME_ARG="--resume"
+          else
+            RESUME_ARG=""
+          fi
+
           python worker.py \
             --end-year "${{ inputs.end_year }}" \
-            --market "${{ inputs.market }}"
+            --market "${{ inputs.market }}" \
+            $RESUME_ARG
 
-      - name: Save results to GitHub
-        if: always() && steps.screener.outcome == 'success'
+      - name: Save results and checkpoints
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -74,7 +88,7 @@ jobs:
           git add results/
 
           if ! git diff --cached --quiet; then
-            git commit -m "Update stock screening results"
+            git commit -m "Update stock screening results and checkpoints"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           else
             echo "No result changes."
@@ -84,7 +98,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stock-screener-logs-${{ github.run_number }}
+          name: stock-screener-${{ github.run_number }}
           path: |
             results/
           if-no-files-found: ignore
