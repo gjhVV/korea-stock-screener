@@ -13,6 +13,7 @@ on:
           - "2025"
           - "2024"
           - "2023"
+
       market:
         description: "검색 시장"
         required: true
@@ -47,6 +48,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
@@ -54,6 +56,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run stock screener
+        id: screener
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
@@ -63,6 +66,7 @@ jobs:
             --market "${{ inputs.market }}"
 
       - name: Save results to GitHub
+        if: always() && steps.screener.outcome == 'success'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -73,6 +77,15 @@ jobs:
             git commit -m "Update stock screening results"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           else
-            echo "No result changes to save."
+            echo "No result changes."
           fi
 
+      - name: Upload execution logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-screener-logs-${{ github.run_number }}
+          path: |
+            results/
+          if-no-files-found: ignore
+          retention-days: 30
