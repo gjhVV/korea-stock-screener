@@ -2,6 +2,7 @@
 import streamlit as st
 import pandas as pd
 import json
+import numpy as np
 from pathlib import Path
 from datetime import datetime
 
@@ -31,12 +32,54 @@ ACTIONS_URL = (
 )
 
 # ==========================================
-# 2. 상단 메뉴
+# 2. 공통 함수
+# ==========================================
+
+def numeric_column(series):
+    """문자열, 쉼표, 결측치 등을 안전하게 숫자로 변환"""
+
+    return pd.to_numeric(
+        series.astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("%", "", regex=False)
+        .str.strip()
+        .replace({
+            "": np.nan,
+            "-": np.nan,
+            "None": np.nan,
+            "nan": np.nan
+        }),
+        errors="coerce"
+    ).replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+
+def move_name_first(data):
+    """종목명을 첫 번째 열로 이동"""
+
+    data = data.copy()
+
+    if "종목명" in data.columns:
+
+        columns = data.columns.tolist()
+        columns.remove("종목명")
+        columns.insert(0, "종목명")
+
+        data = data[columns]
+
+    return data
+
+
+# ==========================================
+# 3. 상단 메뉴
 # ==========================================
 
 col1, col2 = st.columns(2)
 
 with col1:
+
     st.link_button(
         "🚀 백그라운드 검색 실행",
         ACTIONS_URL,
@@ -44,10 +87,12 @@ with col1:
     )
 
 with col2:
+
     if st.button(
         "🔄 검색 결과 새로고침",
         use_container_width=True
     ):
+
         st.rerun()
 
 st.info(
@@ -56,7 +101,7 @@ st.info(
 )
 
 # ==========================================
-# 3. 결과 파일 확인
+# 4. 결과 파일 확인
 # ==========================================
 
 if not CSV_FILE.exists():
@@ -74,7 +119,7 @@ if not CSV_FILE.exists():
     st.stop()
 
 # ==========================================
-# 4. CSV 데이터 읽기
+# 5. CSV 읽기
 # ==========================================
 
 try:
@@ -93,7 +138,7 @@ except Exception as error:
     st.stop()
 
 # ==========================================
-# 5. 실행 정보 읽기
+# 6. 실행 정보 읽기
 # ==========================================
 
 info = {}
@@ -117,7 +162,7 @@ if INFO_FILE.exists():
         )
 
 # ==========================================
-# 6. 검색 실행 정보
+# 7. 검색 실행 정보
 # ==========================================
 
 st.subheader("📋 검색 실행 정보")
@@ -160,13 +205,13 @@ if info.get("status") == "failed":
 
     st.error(
         "최근 검색이 실패했습니다. "
-        "표시된 결과가 이전 검색 결과일 수 있습니다."
+        "표시 결과가 이전 검색 결과일 수 있습니다."
     )
 
 st.divider()
 
 # ==========================================
-# 7. 데이터 검증
+# 8. 데이터 검증
 # ==========================================
 
 if df.empty:
@@ -186,7 +231,24 @@ if "종목명" not in df.columns:
     st.stop()
 
 # ==========================================
-# 8. 종목명 검색 및 시장 선택
+# 9. 숫자 컬럼 변환
+# ==========================================
+
+growth_columns = [
+    "최근 매출 증가율(%)",
+    "3년 누적 매출 증가율(%)"
+]
+
+for column in growth_columns:
+
+    if column in df.columns:
+
+        df[column] = numeric_column(
+            df[column]
+        )
+
+# ==========================================
+# 10. 종목 검색 및 시장 선택
 # ==========================================
 
 st.subheader("🔎 종목 검색 및 조건 설정")
@@ -220,24 +282,23 @@ with col2:
     )
 
 # ==========================================
-# 9. 정렬 기준
+# 11. 정렬 기준
 # ==========================================
 
-sort_options = [
-    "3년 누적 매출 증가율(%)",
-    "최근 매출 증가율(%)"
-]
-
 available_sort = [
-    col for col in sort_options
-    if col in df.columns
+    column for column in [
+        "3년 누적 매출 증가율(%)",
+        "최근 매출 증가율(%)"
+    ]
+    if column in df.columns
 ]
 
 if available_sort:
 
     sort_column = st.selectbox(
         "종목 정렬 기준",
-        available_sort
+        available_sort,
+        key="main_sort"
     )
 
 else:
@@ -245,7 +306,7 @@ else:
     sort_column = None
 
 # ==========================================
-# 10. 필터 적용
+# 12. 필터 적용
 # ==========================================
 
 view = df.copy()
@@ -268,28 +329,25 @@ if (
 ):
 
     view = view[
-        view["시장"] == selected_market
+        view["시장"].astype(str)
+        == selected_market
     ]
 
 growth_column = "최근 매출 증가율(%)"
 
 if growth_column in view.columns:
 
-    view[growth_column] = pd.to_numeric(
-        view[growth_column],
-        errors="coerce"
-    )
-
     min_growth = st.slider(
         "최소 최근 매출 증가율 (%)",
-        min_value=0,
-        max_value=300,
-        value=0,
-        step=1
+        min_value=0.0,
+        max_value=300.0,
+        value=0.0,
+        step=1.0
     )
 
     view = view[
-        view[growth_column] >= min_growth
+        view[growth_column].notna()
+        & (view[growth_column] >= min_growth)
     ]
 
 else:
@@ -298,11 +356,6 @@ else:
 
 if sort_column:
 
-    view[sort_column] = pd.to_numeric(
-        view[sort_column],
-        errors="coerce"
-    )
-
     view = view.sort_values(
         sort_column,
         ascending=False,
@@ -310,7 +363,7 @@ if sort_column:
     )
 
 # ==========================================
-# 11. 검색 결과 요약
+# 13. 검색 결과 요약
 # ==========================================
 
 st.divider()
@@ -330,7 +383,7 @@ col2.metric(
 )
 
 # ==========================================
-# 12. 페이지 설정
+# 14. 페이지 설정
 # ==========================================
 
 page_size = st.selectbox(
@@ -346,18 +399,7 @@ total_pages = max(
     (total_items + page_size - 1) // page_size
 )
 
-page_key = (
-    "stock_page_"
-    + str(selected_market)
-    + "_"
-    + str(search_name)
-    + "_"
-    + str(min_growth)
-    + "_"
-    + str(page_size)
-    + "_"
-    + str(sort_column)
-)
+page_key = "stock_current_page"
 
 if page_key not in st.session_state:
 
@@ -371,7 +413,7 @@ current_page = min(
 st.session_state[page_key] = current_page
 
 # ==========================================
-# 13. 페이지 이동
+# 15. 페이지 이동
 # ==========================================
 
 st.markdown("### 📄 페이지 이동")
@@ -382,20 +424,14 @@ col1, col2, col3, col4, col5 = st.columns(
 
 with col1:
 
-    if st.button(
-        "⏮ 처음",
-        use_container_width=True
-    ):
+    if st.button("⏮ 처음", use_container_width=True):
 
         st.session_state[page_key] = 1
         st.rerun()
 
 with col2:
 
-    if st.button(
-        "◀ 이전",
-        use_container_width=True
-    ):
+    if st.button("◀ 이전", use_container_width=True):
 
         st.session_state[page_key] = max(
             1,
@@ -411,7 +447,7 @@ with col3:
         options=list(range(1, total_pages + 1)),
         index=current_page - 1,
         label_visibility="collapsed",
-        key=page_key + "_selector"
+        key="page_selector"
     )
 
     if selected_page != current_page:
@@ -421,10 +457,7 @@ with col3:
 
 with col4:
 
-    if st.button(
-        "다음 ▶",
-        use_container_width=True
-    ):
+    if st.button("다음 ▶", use_container_width=True):
 
         st.session_state[page_key] = min(
             total_pages,
@@ -435,16 +468,13 @@ with col4:
 
 with col5:
 
-    if st.button(
-        "마지막 ⏭",
-        use_container_width=True
-    ):
+    if st.button("마지막 ⏭", use_container_width=True):
 
         st.session_state[page_key] = total_pages
         st.rerun()
 
 # ==========================================
-# 14. 현재 페이지 데이터
+# 16. 현재 페이지 데이터
 # ==========================================
 
 start_idx = (
@@ -460,18 +490,7 @@ page_df = view.iloc[
     start_idx:end_idx
 ].copy()
 
-# ==========================================
-# 15. 종목명 첫 번째 열 배치
-# ==========================================
-
-if "종목명" in page_df.columns:
-
-    columns = page_df.columns.tolist()
-
-    columns.remove("종목명")
-    columns.insert(0, "종목명")
-
-    page_df = page_df[columns]
+page_df = move_name_first(page_df)
 
 st.caption(
     f"전체 {total_items:,}개 중 "
@@ -480,7 +499,7 @@ st.caption(
 )
 
 # ==========================================
-# 16. 종목 테이블
+# 17. 종목 테이블
 # ==========================================
 
 if page_df.empty:
@@ -505,78 +524,92 @@ st.caption(
 )
 
 # ==========================================
-# 17. 매출 증가율 TOP 20 (오류 수정)
+# 18. TOP 20 정렬 기준 및 그래프
 # ==========================================
 
 st.divider()
 
 st.subheader("🏆 매출 증가율 TOP 20")
 
-growth_columns = [
+top20_options = [
     "최근 매출 증가율(%)",
     "3년 누적 매출 증가율(%)"
 ]
 
-available_growth = [
-    col for col in growth_columns
-    if col in view.columns
+top20_available = [
+    column for column in top20_options
+    if column in view.columns
 ]
 
-if not available_growth:
+if not top20_available:
 
     st.warning(
-        "매출 증가율 데이터가 없습니다."
+        "TOP 20 그래프에 사용할 매출 증가율 컬럼이 없습니다."
     )
 
 else:
 
-    chart_column = st.selectbox(
+    top20_sort = st.selectbox(
         "TOP 20 정렬 기준",
-        available_growth,
+        options=top20_available,
+        index=0,
         key="top20_sort"
     )
 
+    # 원본 데이터 보호
     chart_df = view.copy()
 
-    chart_df[chart_column] = pd.to_numeric(
-        chart_df[chart_column],
-        errors="coerce"
+    # 숫자 변환
+    chart_df[top20_sort] = numeric_column(
+        chart_df[top20_sort]
     )
 
-    chart_df = chart_df.replace(
-        [float("inf"), float("-inf")],
-        float("nan")
-    )
-
+    # 유효한 데이터만 사용
     chart_df = chart_df.dropna(
-        subset=[chart_column, "종목명"]
+        subset=[top20_sort, "종목명"]
     )
 
+    # 종목명 문자열 정리
     chart_df["종목명"] = (
-        chart_df["종목명"].astype(str)
+        chart_df["종목명"]
+        .astype(str)
+        .str.strip()
     )
 
+    chart_df = chart_df[
+        chart_df["종목명"] != ""
+    ]
+
+    # 증가율 내림차순 정렬
     chart_df = chart_df.sort_values(
-        chart_column,
+        by=top20_sort,
         ascending=False
     )
 
+    # 상위 20개
     chart_df = chart_df.head(20).copy()
 
     if chart_df.empty:
 
         st.info(
-            "TOP 20 차트를 표시할 데이터가 없습니다."
+            "표시할 TOP 20 데이터가 없습니다."
         )
 
     else:
 
+        st.caption(
+            f"정렬 기준: {top20_sort}"
+        )
+
+        # 종목명 중복 방지용 그래프 라벨
         if "종목코드" in chart_df.columns:
 
             chart_df["차트명"] = (
                 chart_df["종목명"]
                 + " ("
-                + chart_df["종목코드"].astype(str)
+                + chart_df["종목코드"]
+                .fillna("")
+                .astype(str)
                 + ")"
             )
 
@@ -584,26 +617,51 @@ else:
 
             chart_df["차트명"] = (
                 chart_df["종목명"]
+                + " #"
+                + chart_df.index.astype(str)
             )
 
-        chart_data = chart_df.set_index(
+        # 그래프 데이터 생성
+        chart_data = chart_df[
+            ["차트명", top20_sort]
+        ].copy()
+
+        chart_data = chart_data.set_index(
             "차트명"
-        )[[chart_column]]
+        )
+
+        chart_data = chart_data.sort_values(
+            by=top20_sort,
+            ascending=True
+        )
+
+        # 그래프 출력
+        st.markdown("#### 📊 매출 증가율 그래프")
 
         st.bar_chart(
             chart_data,
-            horizontal=True
+            use_container_width=True
+        )
+
+        # TOP 20 순위표
+        st.markdown("#### 🏅 TOP 20 순위표")
+
+        chart_df.insert(
+            0,
+            "순위",
+            range(1, len(chart_df) + 1)
         )
 
         display_columns = [
-            col for col in [
+            column for column in [
+                "순위",
                 "종목명",
                 "종목코드",
                 "시장",
                 "최근 매출 증가율(%)",
                 "3년 누적 매출 증가율(%)"
             ]
-            if col in chart_df.columns
+            if column in chart_df.columns
         ]
 
         st.dataframe(
@@ -613,23 +671,14 @@ else:
         )
 
 # ==========================================
-# 18. CSV 다운로드
+# 19. CSV 다운로드
 # ==========================================
 
 st.divider()
 
 st.subheader("📥 검색 결과 다운로드")
 
-csv_data = view.copy()
-
-if "종목명" in csv_data.columns:
-
-    columns = csv_data.columns.tolist()
-
-    columns.remove("종목명")
-    columns.insert(0, "종목명")
-
-    csv_data = csv_data[columns]
+csv_data = move_name_first(view)
 
 st.download_button(
     label="📥 현재 검색 결과 CSV 다운로드",
@@ -643,7 +692,7 @@ st.download_button(
 )
 
 # ==========================================
-# 19. API 오류 확인
+# 20. API 오류 확인
 # ==========================================
 
 with st.expander("🔎 API 조회 오류 확인"):
@@ -680,7 +729,7 @@ with st.expander("🔎 API 조회 오류 확인"):
         )
 
 # ==========================================
-# 20. 하단 안내
+# 21. 하단 안내
 # ==========================================
 
 st.divider()
@@ -696,13 +745,10 @@ st.caption(
 )
 
 st.caption(
-    "검색 결과는 투자 참고자료이며 "
-    "매수 추천이 아닙니다."
+    "검색 결과는 투자 참고자료이며 매수 추천이 아닙니다."
 )
 
 st.caption(
     "화면 갱신 시간: "
-    + datetime.now().strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
+    + datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 )
