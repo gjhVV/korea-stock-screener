@@ -62,18 +62,16 @@ def move_name_first(data):
     data = data.copy()
 
     if "종목명" in data.columns:
-
         columns = data.columns.tolist()
         columns.remove("종목명")
         columns.insert(0, "종목명")
-
         data = data[columns]
 
     return data
 
 
 def format_completed_time(value):
-    """검색 완료 시간을 간결하게 표시"""
+    """검색 완료 시간 표시"""
 
     if value is None:
         return "-"
@@ -84,7 +82,6 @@ def format_completed_time(value):
         return "-"
 
     try:
-        # ISO 형식 날짜 처리
         dt = datetime.fromisoformat(
             value.replace("Z", "+00:00")
         )
@@ -92,8 +89,6 @@ def format_completed_time(value):
         return dt.strftime("%Y-%m-%d %H:%M")
 
     except (ValueError, TypeError):
-
-        # 일반 문자열이면 길이를 제한하지 않고 원본 유지
         return value
 
 
@@ -104,7 +99,6 @@ def format_completed_time(value):
 col1, col2 = st.columns(2)
 
 with col1:
-
     st.link_button(
         "🚀 백그라운드 검색 실행",
         ACTIONS_URL,
@@ -112,12 +106,10 @@ with col1:
     )
 
 with col2:
-
     if st.button(
         "🔄 검색 결과 새로고침",
         use_container_width=True
     ):
-
         st.rerun()
 
 st.info(
@@ -187,38 +179,27 @@ if INFO_FILE.exists():
         )
 
 # ==========================================
-# 7. 검색 실행 정보 - 컴팩트 디자인
+# 7. 검색 실행 정보
 # ==========================================
 
 st.markdown(
     """
     <style>
 
-    /* 검색 실행 정보 카드 */
     div[data-testid="stMetric"] {
         padding: 5px 8px !important;
-        background-color: rgba(128, 128, 128, 0.07);
+        background-color: rgba(128,128,128,0.07);
         border-radius: 7px;
         min-height: 58px;
     }
 
-    /* 항목 제목 */
     div[data-testid="stMetricLabel"] {
         font-size: 11px !important;
     }
 
-    /* 기본 숫자 */
     div[data-testid="stMetricValue"] {
         font-size: 18px !important;
         white-space: normal !important;
-    }
-
-    /* 완료 시간만 작게 */
-    div[data-testid="stColumn"]:last-child
-    div[data-testid="stMetricValue"] {
-        font-size: 13px !important;
-        line-height: 1.4 !important;
-        white-space: nowrap !important;
     }
 
     </style>
@@ -228,7 +209,6 @@ st.markdown(
 
 st.markdown("##### 📋 검색 실행 정보")
 
-# 첫 번째 줄
 a, b, c, d = st.columns(4)
 
 a.metric(
@@ -251,7 +231,6 @@ d.metric(
     str(info.get('market', '-'))
 )
 
-# 두 번째 줄
 e, f = st.columns([1, 2])
 
 e.metric(
@@ -313,7 +292,7 @@ for column in growth_columns:
         )
 
 # ==========================================
-# 10. 종목 검색 및 시장 선택
+# 10. 종목 검색 및 조건 설정
 # ==========================================
 
 st.subheader("🔎 종목 검색 및 조건 설정")
@@ -324,7 +303,8 @@ with col1:
 
     search_name = st.text_input(
         "종목명 검색",
-        placeholder="종목명을 입력하세요"
+        placeholder="종목명을 입력하세요",
+        key="search_name"
     )
 
 with col2:
@@ -343,7 +323,8 @@ with col2:
 
     selected_market = st.selectbox(
         "시장 선택",
-        market_options
+        market_options,
+        key="market_select"
     )
 
 # ==========================================
@@ -371,7 +352,28 @@ else:
     sort_column = None
 
 # ==========================================
-# 12. 필터 적용
+# 12. 최소 매출 증가율 필터
+# ==========================================
+
+growth_column = "최근 매출 증가율(%)"
+
+if growth_column in df.columns:
+
+    min_growth = st.number_input(
+        "최소 최근 매출 증가율 (%)",
+        min_value=0.0,
+        max_value=300.0,
+        value=0.0,
+        step=1.0,
+        key="min_growth"
+    )
+
+else:
+
+    min_growth = 0.0
+
+# ==========================================
+# 13. 필터 적용
 # ==========================================
 
 view = df.copy()
@@ -382,42 +384,25 @@ if search_name:
         view["종목명"]
         .astype(str)
         .str.contains(
-            search_name,
+            search_name.strip(),
             case=False,
-            na=False
+            na=False,
+            regex=False
         )
     ]
 
-if (
-    selected_market != "전체"
-    and "시장" in view.columns
-):
+if selected_market != "전체" and "시장" in view.columns:
 
     view = view[
-        view["시장"].astype(str)
-        == selected_market
+        view["시장"].astype(str) == selected_market
     ]
 
-growth_column = "최근 매출 증가율(%)"
-
 if growth_column in view.columns:
-
-    min_growth = st.slider(
-        "최소 최근 매출 증가율 (%)",
-        min_value=0.0,
-        max_value=300.0,
-        value=0.0,
-        step=1.0
-    )
 
     view = view[
         view[growth_column].notna()
         & (view[growth_column] >= min_growth)
     ]
-
-else:
-
-    min_growth = 0
 
 if sort_column:
 
@@ -427,8 +412,10 @@ if sort_column:
         na_position="last"
     )
 
+view = view.reset_index(drop=True)
+
 # ==========================================
-# 13. 검색 결과 요약
+# 14. 검색 결과 요약
 # ==========================================
 
 st.divider()
@@ -448,13 +435,14 @@ col2.metric(
 )
 
 # ==========================================
-# 14. 페이지 설정
+# 15. 페이지 설정
 # ==========================================
 
 page_size = st.selectbox(
     "페이지당 표시 종목 수",
     [10, 20, 30, 50, 100],
-    index=1
+    index=1,
+    key="page_size"
 )
 
 total_items = len(view)
@@ -470,6 +458,7 @@ if page_key not in st.session_state:
 
     st.session_state[page_key] = 1
 
+# 검색 조건 변경 시 페이지 범위 보정
 current_page = min(
     max(1, st.session_state[page_key]),
     total_pages
@@ -478,7 +467,7 @@ current_page = min(
 st.session_state[page_key] = current_page
 
 # ==========================================
-# 15. 페이지 이동
+# 16. 페이지 이동
 # ==========================================
 
 st.markdown("### 📄 페이지 이동")
@@ -489,20 +478,24 @@ col1, col2, col3, col4, col5 = st.columns(
 
 with col1:
 
-    if st.button("⏮ 처음", use_container_width=True):
+    if st.button(
+        "⏮ 처음",
+        use_container_width=True,
+        disabled=current_page == 1
+    ):
 
         st.session_state[page_key] = 1
         st.rerun()
 
 with col2:
 
-    if st.button("◀ 이전", use_container_width=True):
+    if st.button(
+        "◀ 이전",
+        use_container_width=True,
+        disabled=current_page == 1
+    ):
 
-        st.session_state[page_key] = max(
-            1,
-            current_page - 1
-        )
-
+        st.session_state[page_key] = current_page - 1
         st.rerun()
 
 with col3:
@@ -522,28 +515,32 @@ with col3:
 
 with col4:
 
-    if st.button("다음 ▶", use_container_width=True):
+    if st.button(
+        "다음 ▶",
+        use_container_width=True,
+        disabled=current_page >= total_pages
+    ):
 
-        st.session_state[page_key] = min(
-            total_pages,
-            current_page + 1
-        )
-
+        st.session_state[page_key] = current_page + 1
         st.rerun()
 
 with col5:
 
-    if st.button("마지막 ⏭", use_container_width=True):
+    if st.button(
+        "마지막 ⏭",
+        use_container_width=True,
+        disabled=current_page >= total_pages
+    ):
 
         st.session_state[page_key] = total_pages
         st.rerun()
 
 # ==========================================
-# 16. 현재 페이지 데이터
+# 17. 현재 페이지 데이터
 # ==========================================
 
 start_idx = (
-    st.session_state[page_key] - 1
+    current_page - 1
 ) * page_size
 
 end_idx = min(
@@ -564,7 +561,7 @@ st.caption(
 )
 
 # ==========================================
-# 17. 종목 테이블
+# 18. 종목 테이블
 # ==========================================
 
 if page_df.empty:
@@ -583,13 +580,11 @@ else:
     )
 
 st.caption(
-    f"현재 페이지: "
-    f"{st.session_state[page_key]} / "
-    f"{total_pages}"
+    f"현재 페이지: {current_page} / {total_pages}"
 )
 
 # ==========================================
-# 18. TOP 20 정렬 기준 및 그래프
+# 19. TOP 20 정렬 기준 및 그래프
 # ==========================================
 
 st.divider()
@@ -603,7 +598,7 @@ top20_options = [
 
 top20_available = [
     column for column in top20_options
-    if column in view.columns
+    if column in df.columns
 ]
 
 if not top20_available:
@@ -621,37 +616,32 @@ else:
         key="top20_sort"
     )
 
-    # 원본 데이터 보호
-    chart_df = view.copy()
+    # 검색 필터와 독립적으로 전체 조건 충족 종목에서 TOP 20 산출
+    chart_df = df.copy()
 
-    # 숫자 변환
     chart_df[top20_sort] = numeric_column(
         chart_df[top20_sort]
     )
 
-    # 유효한 데이터만 사용
-    chart_df = chart_df.dropna(
-        subset=[top20_sort, "종목명"]
-    )
-
-    # 종목명 문자열 정리
     chart_df["종목명"] = (
         chart_df["종목명"]
         .astype(str)
         .str.strip()
     )
 
+    chart_df = chart_df.dropna(
+        subset=[top20_sort]
+    )
+
     chart_df = chart_df[
         chart_df["종목명"] != ""
     ]
 
-    # 증가율 내림차순 정렬
     chart_df = chart_df.sort_values(
         by=top20_sort,
         ascending=False
     )
 
-    # 상위 20개
     chart_df = chart_df.head(20).copy()
 
     if chart_df.empty:
@@ -666,7 +656,6 @@ else:
             f"정렬 기준: {top20_sort}"
         )
 
-        # 종목명 중복 방지용 그래프 라벨
         if "종목코드" in chart_df.columns:
 
             chart_df["차트명"] = (
@@ -686,7 +675,6 @@ else:
                 + chart_df.index.astype(str)
             )
 
-        # 그래프 데이터 생성
         chart_data = chart_df[
             ["차트명", top20_sort]
         ].copy()
@@ -700,7 +688,6 @@ else:
             ascending=True
         )
 
-        # 그래프 출력
         st.markdown("#### 📊 매출 증가율 그래프")
 
         st.bar_chart(
@@ -708,7 +695,6 @@ else:
             use_container_width=True
         )
 
-        # TOP 20 순위표
         st.markdown("#### 🏅 TOP 20 순위표")
 
         chart_df.insert(
@@ -736,7 +722,7 @@ else:
         )
 
 # ==========================================
-# 19. CSV 다운로드
+# 20. CSV 다운로드
 # ==========================================
 
 st.divider()
@@ -757,7 +743,7 @@ st.download_button(
 )
 
 # ==========================================
-# 20. API 오류 확인
+# 21. API 오류 확인
 # ==========================================
 
 with st.expander("🔎 API 조회 오류 확인"):
@@ -794,7 +780,7 @@ with st.expander("🔎 API 조회 오류 확인"):
         )
 
 # ==========================================
-# 21. 하단 안내
+# 22. 하단 안내
 # ==========================================
 
 st.divider()
