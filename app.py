@@ -162,12 +162,45 @@ if INFO_FILE.exists():
         )
 
 # ==========================================
-# 7. 검색 실행 정보
+# 7. 검색 실행 정보 - 컴팩트 디자인
 # ==========================================
 
-st.subheader("📋 검색 실행 정보")
+st.markdown(
+    """
+    <style>
 
-a, b, c = st.columns(3)
+    /* 검색 실행 정보 영역 */
+    div[data-testid="stMetric"] {
+        padding: 5px 8px !important;
+        background-color: rgba(128, 128, 128, 0.07);
+        border-radius: 7px;
+    }
+
+    /* 항목 제목 */
+    div[data-testid="stMetricLabel"] {
+        font-size: 11px !important;
+    }
+
+    /* 숫자 및 표시 값 */
+    div[data-testid="stMetricValue"] {
+        font-size: 19px !important;
+    }
+
+    /* 보조 텍스트 */
+    div[data-testid="stMetricDelta"] {
+        font-size: 10px !important;
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+st.markdown(
+    "##### 📋 검색 실행 정보"
+)
+
+a, b, c, d, e, f = st.columns(6)
 
 a.metric(
     "검색 대상",
@@ -184,21 +217,19 @@ c.metric(
     f"{info.get('error_count', 0):,}건"
 )
 
-d, e, f = st.columns(3)
-
 d.metric(
     "검색 시장",
-    str(info.get("market", "-"))
+    str(info.get('market', '-'))
 )
 
 e.metric(
     "검색 연도",
-    str(info.get("years", "-"))
+    str(info.get('years', '-'))
 )
 
 f.metric(
-    "검색 완료 시간",
-    str(info.get("completed_at", "-"))
+    "완료 시간",
+    str(info.get('completed_at', '-'))
 )
 
 if info.get("status") == "failed":
