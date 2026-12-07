@@ -162,33 +162,39 @@ if INFO_FILE.exists():
         )
 
 # ==========================================
-# 7. 검색 실행 정보 - 컴팩트 디자인
+# 7. 검색 실행 정보 - 개선 디자인
 # ==========================================
 
 st.markdown(
     """
     <style>
 
-    /* 검색 실행 정보 영역 */
+    /* 검색 실행 정보 카드 */
     div[data-testid="stMetric"] {
-        padding: 5px 8px !important;
+        padding: 6px 9px !important;
         background-color: rgba(128, 128, 128, 0.07);
         border-radius: 7px;
+        min-height: 66px;
     }
 
     /* 항목 제목 */
     div[data-testid="stMetricLabel"] {
         font-size: 11px !important;
+        white-space: normal !important;
     }
 
-    /* 숫자 및 표시 값 */
+    /* 숫자 및 값 */
     div[data-testid="stMetricValue"] {
-        font-size: 19px !important;
+        font-size: 18px !important;
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
     }
 
-    /* 보조 텍스트 */
-    div[data-testid="stMetricDelta"] {
-        font-size: 10px !important;
+    /* 작은 화면에서도 값이 잘리지 않도록 */
+    div[data-testid="stMetricValue"] > div {
+        white-space: normal !important;
+        overflow-wrap: anywhere !important;
     }
 
     </style>
@@ -196,11 +202,10 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-st.markdown(
-    "##### 📋 검색 실행 정보"
-)
+st.markdown("##### 📋 검색 실행 정보")
 
-a, b, c, d, e, f = st.columns(6)
+# 첫 번째 줄: 4개 항목
+a, b, c, d = st.columns(4)
 
 a.metric(
     "검색 대상",
@@ -222,13 +227,16 @@ d.metric(
     str(info.get('market', '-'))
 )
 
+# 두 번째 줄: 검색 연도와 완료 시간
+e, f = st.columns([1, 2])
+
 e.metric(
     "검색 연도",
     str(info.get('years', '-'))
 )
 
 f.metric(
-    "완료 시간",
+    "검색 완료 시간",
     str(info.get('completed_at', '-'))
 )
 
