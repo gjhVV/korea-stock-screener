@@ -1,9 +1,8 @@
 
 import os
-import sys
 import json
 import time
-import argparse
+import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -11,6 +10,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 import pandas as pd
 
+
+# =====================================================
+# 설정
+# =====================================================
 
 FIN_URL = (
     "https://apis.data.go.kr/1160100/service/"
@@ -25,106 +28,114 @@ KRX_URL = (
 FIN_KEY = os.environ.get("FIN_API_KEY", "").strip()
 KRX_KEY = os.environ.get("KRX_API_KEY", "").strip()
 
-PAGE_SIZE = 1000
 MAX_WORKERS = 6
+REQUEST_INTERVAL = 0.08
+PAGE_SIZE = 100
 
 RESULT_DIR = Path("results")
 RESULT_DIR.mkdir(exist_ok=True)
 
+local_tz = timezone(timedelta(hours=9))
+
+thread_local = threading.local()
+rate_lock = threading.Lock()
+last_request_time = 0.0
+
+
+# =====================================================
+# 로그
+# =====================================================
 
 def log(message):
-    print(
-        datetime.now().strftime("%H:%M:%S"),
-        message,
-        flush=True
-    )
+    now = datetime.now(local_tz).strftime("%H:%M:%S")
+    print(f"{now} {message}", flush=True)
 
 
-def normalize(value):
-    return str(value).strip().replace(".0", "")
+def save_json(filename, data):
+    with open(
+        RESULT_DIR / filename,
+        "w",
+        encoding="utf-8"
+    ) as f:
+        json.dump(
+            data,
+            f,
+            ensure_ascii=False,
+            indent=2
+        )
 
 
-def request_api(url, key, params=None):
-    """API 호출, 재시도 및 오류 확인"""
+# =====================================================
+# API 세션 및 호출 속도 제한
+# =====================================================
 
-    if not key:
-        raise RuntimeError("API 인증키가 없습니다.")
+def get_session():
 
-    query = {
-        **(params or {}),
-        "serviceKey": key,
-        "resultType": "json",
-        "numOfRows": PAGE_SIZE
-    }
+    if not hasattr(thread_local, "session"):
 
-    last_error = None
+        session = requests.Session()
 
-    for attempt in range(4):
+        session.headers.update({
+            "User-Agent": "KoreaStockScreener/2.0",
+            "Accept": "application/json"
+        })
 
-        try:
-            response = requests.get(
-                url,
-                params=query,
-                timeout=(10, 45)
-            )
+        thread_local.session = session
 
-            if response.status_code == 429:
-                raise RuntimeError("HTTP 429: 호출 제한")
+    return thread_local.session
 
-            response.raise_for_status()
 
-            try:
-                data = response.json()
-            except ValueError:
-                raise RuntimeError(
-                    "JSON 응답이 아닙니다: "
-                    + response.text[:300]
-                )
+def wait_for_rate_limit():
 
-            header = data.get(
-                "response", {}
-            ).get("header", {})
+    global last_request_time
 
-            code = str(
-                header.get("resultCode", "00")
-            )
+    with rate_lock:
 
-            if code not in ("00", "0"):
-                raise RuntimeError(
-                    f"API {code}: "
-                    f"{header.get('resultMsg', '')}"
-                )
+        now = time.monotonic()
 
-            return data
+        wait = (
+            REQUEST_INTERVAL
+            - (now - last_request_time)
+        )
 
-        except Exception as error:
-
-            last_error = error
-
-            if attempt == 3:
-                break
-
-            wait = min(2 ** attempt, 15)
-
-            log(
-                f"API 재시도 {attempt + 1}/3: "
-                f"{error}"
-            )
-
+        if wait > 0:
             time.sleep(wait)
 
-    raise RuntimeError(str(last_error))
+        last_request_time = time.monotonic()
 
+
+# =====================================================
+# API 응답 처리
+# =====================================================
 
 def parse_items(data):
-    body = data.get(
-        "response", {}
-    ).get("body", {})
+
+    response = data.get("response", data)
+
+    header = response.get("header", {})
+
+    if isinstance(header, dict):
+
+        code = str(
+            header.get("resultCode", "00")
+        )
+
+        if code not in ("00", "0"):
+
+            raise RuntimeError(
+                f"API 오류 {code}: "
+                f"{header.get('resultMsg', '')}"
+            )
+
+    body = response.get("body", {})
+
+    if not isinstance(body, dict):
+        return [], 0
 
     items = body.get("items", {})
 
     if not isinstance(items, dict):
-        return [], 0
+        return [], int(body.get("totalCount", 0) or 0)
 
     rows = items.get("item", [])
 
@@ -139,22 +150,144 @@ def parse_items(data):
     return rows, total
 
 
-def fetch_pages(url, key, filters=None):
-    """API 페이지 전체 조회"""
+# =====================================================
+# API 요청
+# =====================================================
+
+def request_api(url, key, params=None):
+
+    if not key:
+        raise RuntimeError("API 인증키가 없습니다.")
+
+    # Decoding 인증키를 그대로 사용합니다.
+    # requests가 URL 인코딩을 자동 처리합니다.
+    query = {
+        **(params or {}),
+        "serviceKey": key,
+        "resultType": "json"
+    }
+
+    session = get_session()
+
+    last_error = None
+
+    for attempt in range(3):
+
+        try:
+
+            wait_for_rate_limit()
+
+            response = session.get(
+                url,
+                params=query,
+                timeout=(10, 40)
+            )
+
+            if response.status_code == 403:
+
+                body = response.text[:1000]
+
+                # 인증키 노출 방지
+                body = body.replace(key, "***")
+
+                raise RuntimeError(
+                    "HTTP 403 접근 거부. "
+                    "인증키 승인상태, 키 종류, API 권한을 "
+                    "확인하세요. 서버 응답: "
+                    + body
+                )
+
+            if response.status_code == 401:
+
+                raise RuntimeError(
+                    "HTTP 401 인증 실패"
+                )
+
+            if response.status_code == 429:
+
+                raise RuntimeError(
+                    "HTTP 429 API 호출 한도 초과"
+                )
+
+            if response.status_code >= 500:
+
+                raise RuntimeError(
+                    f"HTTP {response.status_code} 서버 오류"
+                )
+
+            if response.status_code >= 400:
+
+                raise RuntimeError(
+                    f"HTTP {response.status_code} 요청 오류: "
+                    f"{response.text[:500]}"
+                )
+
+            try:
+                data = response.json()
+
+            except ValueError:
+
+                raise RuntimeError(
+                    "JSON 변환 실패: "
+                    + response.text[:500]
+                )
+
+            # API 자체 오류코드 확인
+            parse_items(data)
+
+            return data
+
+        except Exception as error:
+
+            last_error = error
+
+            error_text = str(error)
+
+            # 인증 및 권한 오류는 재시도하지 않습니다.
+            if (
+                "403" in error_text
+                or "401" in error_text
+                or "429" in error_text
+            ):
+                break
+
+            if attempt < 2:
+
+                delay = 2 ** attempt
+
+                log(
+                    f"API 재시도 "
+                    f"{attempt + 1}/2: "
+                    f"{error}"
+                )
+
+                time.sleep(delay)
+
+    raise RuntimeError(str(last_error))
+
+
+# =====================================================
+# KRX 종목 조회
+# =====================================================
+
+def fetch_krx_pages(bas_dt=None):
 
     page = 1
-    rows_all = []
+    all_rows = []
 
     while True:
 
         params = {
-            **(filters or {}),
-            "pageNo": page
+            "pageNo": page,
+            "numOfRows": 1000
         }
 
+        if bas_dt:
+            params["basDt"] = bas_dt
+
         data = request_api(
-            url,
-            key,
+            KRX_URL,
+            KRX_KEY,
             params
         )
 
@@ -163,30 +296,27 @@ def fetch_pages(url, key, filters=None):
         if not rows:
             break
 
-        rows_all.extend(rows)
+        all_rows.extend(rows)
 
         log(
-            f"페이지 {page} 조회: "
-            f"{len(rows_all):,}/{total:,}"
+            f"KRX 페이지 {page}: "
+            f"{len(all_rows):,}/{total:,}"
         )
 
-        if total and len(rows_all) >= total:
+        if total and len(all_rows) >= total:
             break
 
-        if len(rows) < PAGE_SIZE:
+        if len(rows) < 1000:
             break
 
         page += 1
 
-        if page > 1000:
+        if page > 100:
             raise RuntimeError(
-                "페이지 조회 한도 초과"
+                "KRX 페이지 조회 한도 초과"
             )
 
-        # API 호출 제한을 고려한 대기
-        time.sleep(0.15)
-
-    return rows_all
+    return all_rows
 
 
 def get_krx_stocks():
@@ -197,6 +327,7 @@ def get_krx_stocks():
 
     rows = []
 
+    # 최근 기준일 조회
     for offset in range(15):
 
         bas_dt = (
@@ -205,11 +336,7 @@ def get_krx_stocks():
 
         try:
 
-            rows = fetch_pages(
-                KRX_URL,
-                KRX_KEY,
-                {"basDt": bas_dt}
-            )
+            rows = fetch_krx_pages(bas_dt)
 
             if rows:
                 log(
@@ -226,7 +353,7 @@ def get_krx_stocks():
 
     if not rows:
         raise RuntimeError(
-            "KRX 상장종목 조회 실패"
+            "KRX 종목정보 조회 실패"
         )
 
     df = pd.DataFrame(rows)
@@ -239,13 +366,13 @@ def get_krx_stocks():
     ]
 
     missing = [
-        col for col in required
-        if col not in df.columns
+        x for x in required
+        if x not in df.columns
     ]
 
     if missing:
         raise RuntimeError(
-            "KRX 응답 필드 누락: "
+            "KRX 필드 누락: "
             + ", ".join(missing)
         )
 
@@ -274,6 +401,10 @@ def get_krx_stocks():
         ])
     ]
 
+    df = df[
+        df["crno"].str.fullmatch(r"\d{13}", na=False)
+    ]
+
     df = df.drop_duplicates(
         subset=["srtnCd"]
     )
@@ -281,52 +412,64 @@ def get_krx_stocks():
     return df.reset_index(drop=True)
 
 
-def get_financial_year(year):
-    """사업연도 전체 재무정보 조회"""
+# =====================================================
+# 재무정보 조회
+# =====================================================
 
-    log(f"{year}년 재무정보 조회 시작")
+def get_company_financial(crno, year):
 
-    rows = fetch_pages(
+    params = {
+        "crno": str(crno),
+        "bizYear": str(year),
+        "pageNo": 1,
+        "numOfRows": PAGE_SIZE
+    }
+
+    data = request_api(
         FIN_URL,
         FIN_KEY,
-        {"bizYear": str(year)}
+        params
     )
+
+    rows, total = parse_items(data)
 
     if not rows:
-        raise RuntimeError(
-            f"{year}년 재무정보가 없습니다."
+        return []
+
+    # 기업별 재무정보가 여러 페이지인 경우
+    page = 2
+
+    while len(rows) < total:
+
+        next_params = {
+            **params,
+            "pageNo": page
+        }
+
+        next_data = request_api(
+            FIN_URL,
+            FIN_KEY,
+            next_params
         )
 
-    df = pd.DataFrame(rows)
+        next_rows, _ = parse_items(next_data)
 
-    required = [
-        "crno",
-        "bizYear",
-        "fnclDcd",
-        "enpSaleAmt",
-        "enpBzopPft"
-    ]
+        if not next_rows:
+            break
 
-    missing = [
-        col for col in required
-        if col not in df.columns
-    ]
+        rows.extend(next_rows)
+        page += 1
 
-    if missing:
-        raise RuntimeError(
-            f"{year}년 필드 누락: "
-            + ", ".join(missing)
-        )
+        if page > 10:
+            break
 
-    log(
-        f"{year}년 재무정보 완료: "
-        f"{len(df):,}건"
-    )
-
-    return df
+    return rows
 
 
 def get_number(value):
+
+    if value is None:
+        return None
 
     try:
 
@@ -341,10 +484,19 @@ def get_number(value):
         return None
 
 
+# =====================================================
+# 재무제표 기준 구분
+# =====================================================
+
 def get_basis(row):
 
-    code = str(row.get("fnclDcd", ""))
-    name = str(row.get("fnclDcdNm", ""))
+    code = str(
+        row.get("fnclDcd", "")
+    )
+
+    name = str(
+        row.get("fnclDcdNm", "")
+    )
 
     if (
         "Consolidated" in code
@@ -361,17 +513,63 @@ def get_basis(row):
     return None
 
 
-def prepare_financial(frames):
+# =====================================================
+# 기업별 3개년 재무정보 수집
+# =====================================================
 
-    records = []
+def collect_company(stock, years):
 
-    for year, df in frames.items():
+    crno = str(stock["crno"])
 
-        for _, row in df.iterrows():
+    financials = {}
+    errors = []
 
-            crno = normalize(
-                row.get("crno", "")
+    for year in years:
+
+        try:
+
+            rows = get_company_financial(
+                crno,
+                year
             )
+
+            financials[year] = rows
+
+        except Exception as error:
+
+            financials[year] = []
+
+            errors.append({
+                "종목명": stock["itmsNm"],
+                "종목코드": stock["srtnCd"],
+                "법인등록번호": crno,
+                "연도": year,
+                "오류": str(error)
+            })
+
+    return stock, financials, errors
+
+
+# =====================================================
+# 기업별 조건 분석
+# =====================================================
+
+def analyze_company(stock, financials, years):
+
+    year_data = {}
+
+    for year in years:
+
+        rows = financials.get(year, [])
+
+        if not rows:
+            return None
+
+        choices = {}
+
+        for row in rows:
+
+            basis = get_basis(row)
 
             sales = get_number(
                 row.get("enpSaleAmt")
@@ -381,104 +579,100 @@ def prepare_financial(frames):
                 row.get("enpBzopPft")
             )
 
-            basis = get_basis(row)
-
             if (
-                not crno
-                or crno == "nan"
+                basis is None
                 or sales is None
                 or profit is None
-                or basis is None
             ):
                 continue
 
-            records.append({
-                "crno": crno,
-                "year": int(year),
+            choices[basis] = {
                 "sales": sales,
-                "profit": profit,
-                "basis": basis
-            })
+                "profit": profit
+            }
 
-    return pd.DataFrame(records)
+        year_data[year] = choices
 
-
-def scan_company(stock, grouped, years):
-
-    crno = normalize(stock["crno"])
-
-    company = grouped.get(crno, {})
-
-    if not all(
-        year in company for year in years
-    ):
-        return None
-
+    # 세 연도 모두 존재하는 동일한 기준 선택
     if all(
-        "연결" in company[year]
-        for year in years
+        "연결" in year_data[y]
+        for y in years
     ):
         basis = "연결"
 
     elif all(
-        "별도" in company[year]
-        for year in years
+        "별도" in year_data[y]
+        for y in years
     ):
         basis = "별도"
 
     else:
         return None
 
-    rows = [
-        company[year][basis]
-        for year in years
+    selected = [
+        year_data[y][basis]
+        for y in years
     ]
 
     sales = [
-        row["sales"] for row in rows
+        x["sales"] for x in selected
     ]
 
     profits = [
-        row["profit"] for row in rows
+        x["profit"] for x in selected
     ]
 
+    # 매출액 3년 연속 증가
     if not (
         sales[0] < sales[1] < sales[2]
     ):
         return None
 
+    # 영업이익 3년 연속 흑자
     if not all(
-        value > 0 for value in profits
+        x > 0 for x in profits
     ):
         return None
 
-    return {
+    result = {
         "종목명": stock["itmsNm"],
         "종목코드": stock["srtnCd"],
         "시장": stock["mrktCtg"],
-        "재무제표": basis,
-
-        f"{years[0]} 매출(억원)": sales[0] / 1e8,
-        f"{years[1]} 매출(억원)": sales[1] / 1e8,
-        f"{years[2]} 매출(억원)": sales[2] / 1e8,
-
-        f"{years[0]} 영업이익(억원)": profits[0] / 1e8,
-        f"{years[1]} 영업이익(억원)": profits[1] / 1e8,
-        f"{years[2]} 영업이익(억원)": profits[2] / 1e8,
-
-        "최근 매출 증가율(%)": round(
-            (sales[2] / sales[1] - 1) * 100,
-            2
-        ),
-
-        "3년 누적 매출 증가율(%)": round(
-            (sales[2] / sales[0] - 1) * 100,
-            2
-        )
+        "재무제표": basis
     }
 
+    for index, year in enumerate(years):
+
+        result[f"{year} 매출(억원)"] = round(
+            sales[index] / 1e8,
+            2
+        )
+
+        result[f"{year} 영업이익(억원)"] = round(
+            profits[index] / 1e8,
+            2
+        )
+
+    result["최근 매출 증가율(%)"] = round(
+        (sales[2] / sales[1] - 1) * 100,
+        2
+    )
+
+    result["3년 누적 매출 증가율(%)"] = round(
+        (sales[2] / sales[0] - 1) * 100,
+        2
+    )
+
+    return result
+
+
+# =====================================================
+# 검색 실행
+# =====================================================
 
 def main():
+
+    import argparse
 
     parser = argparse.ArgumentParser()
 
@@ -502,17 +696,19 @@ def main():
         args.end_year
     ]
 
-    log("===== 검색 시작 =====")
-
+    log("================================")
+    log("국내 주식 백그라운드 검색 시작")
     log(f"검색연도: {years}")
     log(f"시장: {args.market}")
+    log(f"동시 조회 기업 수: {MAX_WORKERS}")
+    log("================================")
 
     if not FIN_KEY or not KRX_KEY:
         raise RuntimeError(
-            "GitHub Actions API Secrets가 없습니다."
+            "FIN_API_KEY 또는 KRX_API_KEY가 없습니다."
         )
 
-    # 1. KRX 종목 조회
+    # 1. 종목 조회
     stocks = get_krx_stocks()
 
     if args.market != "ALL":
@@ -521,79 +717,90 @@ def main():
             stocks["mrktCtg"] == args.market
         ]
 
+    stocks = stocks.reset_index(drop=True)
+
+    total = len(stocks)
+
+    log(f"검색 대상 종목: {total:,}개")
+
+    # 예상 호출량
+    estimated_calls = total * len(years)
+
     log(
-        f"검색 대상: {len(stocks):,}개"
+        f"예상 재무정보 API 호출: "
+        f"{estimated_calls:,}회"
     )
 
-    # 2. 재무정보 연도별 조회
-    frames = {}
+    if estimated_calls > 10000:
 
-    for year in years:
-        frames[year] = get_financial_year(year)
-
-    # 3. 재무 데이터 정리
-    financial = prepare_financial(frames)
-
-    if financial.empty:
         raise RuntimeError(
-            "분석 가능한 재무정보가 없습니다."
+            "예상 호출량이 10,000회를 초과합니다. "
+            "시장별로 나누어 검색하세요."
         )
 
-    log(
-        f"분석 가능한 재무 레코드: "
-        f"{len(financial):,}건"
-    )
-
-    # 4. 법인등록번호별 그룹화
-    grouped = {}
-
-    for _, row in financial.iterrows():
-
-        grouped.setdefault(
-            row["crno"], {}
-        ).setdefault(
-            row["year"], {}
-        )[row["basis"]] = {
-            "sales": row["sales"],
-            "profit": row["profit"]
-        }
-
-    # 5. 종목별 조건 분석
+    # 2. 기업별 재무정보 수집
     results = []
+    errors = []
+
     completed = 0
+    matched = 0
 
     with ThreadPoolExecutor(
         max_workers=MAX_WORKERS
     ) as executor:
 
-        futures = [
+        futures = {
             executor.submit(
-                scan_company,
+                collect_company,
                 row,
-                grouped,
                 years
-            )
+            ): row
             for _, row in stocks.iterrows()
-        ]
+        }
 
         for future in as_completed(futures):
 
-            completed += 1
+            stock = futures[future]
 
-            result = future.result()
+            try:
 
-            if result:
-                results.append(result)
-
-            if completed % 100 == 0:
-
-                log(
-                    f"분석 진행: {completed:,}/"
-                    f"{len(stocks):,} "
-                    f"· 통과: {len(results):,}"
+                stock, financials, company_errors = (
+                    future.result()
                 )
 
-    # 6. 결과 저장
+                errors.extend(company_errors)
+
+                result = analyze_company(
+                    stock,
+                    financials,
+                    years
+                )
+
+                if result:
+                    results.append(result)
+                    matched += 1
+
+            except Exception as error:
+
+                errors.append({
+                    "종목명": stock["itmsNm"],
+                    "종목코드": stock["srtnCd"],
+                    "법인등록번호": stock["crno"],
+                    "연도": "",
+                    "오류": str(error)
+                })
+
+            completed += 1
+
+            if completed % 25 == 0 or completed == total:
+
+                log(
+                    f"검색 진행: {completed:,}/{total:,} "
+                    f"· 조건 충족: {matched:,} "
+                    f"· 오류: {len(errors):,}"
+                )
+
+    # 3. 결과 저장
     result_df = pd.DataFrame(results)
 
     if not result_df.empty:
@@ -603,51 +810,48 @@ def main():
             ascending=False
         )
 
-    csv_path = RESULT_DIR / "latest.csv"
-
     result_df.to_csv(
-        csv_path,
+        RESULT_DIR / "latest.csv",
         index=False,
         encoding="utf-8-sig"
     )
 
-    now = datetime.now(
-        timezone(timedelta(hours=9))
+    error_df = pd.DataFrame(errors)
+
+    error_df.to_csv(
+        RESULT_DIR / "errors.csv",
+        index=False,
+        encoding="utf-8-sig"
     )
+
+    # 4. 실행 정보 저장
+    completed_at = datetime.now(
+        local_tz
+    ).isoformat()
 
     info = {
         "status": "success",
-        "completed_at": now.isoformat(),
+        "completed_at": completed_at,
         "years": years,
         "market": args.market,
-        "total_stocks": len(stocks),
-        "financial_records": len(financial),
-        "matched_stocks": len(result_df)
+        "total_stocks": total,
+        "matched_stocks": len(result_df),
+        "error_count": len(errors),
+        "estimated_financial_calls": estimated_calls
     }
 
-    with open(
-        RESULT_DIR / "run_info.json",
-        "w",
-        encoding="utf-8"
-    ) as file:
-
-        json.dump(
-            info,
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
-
-    log("===== 검색 완료 =====")
-
-    log(
-        f"최종 통과 종목: "
-        f"{len(result_df):,}개"
+    save_json(
+        "run_info.json",
+        info
     )
 
-    log(
-        f"결과 저장: {csv_path}"
-    )
+    log("================================")
+    log("검색 완료")
+    log(f"검색 대상: {total:,}개")
+    log(f"조건 충족: {len(result_df):,}개")
+    log(f"오류: {len(errors):,}개")
+    log("결과 저장 완료")
+    log("================================")
 
 
 if __name__ == "__main__":
@@ -657,9 +861,17 @@ if __name__ == "__main__":
 
     except Exception as error:
 
-        log(
-            f"검색 실패: {error}"
+        log(f"검색 실패: {error}")
+
+        save_json(
+            "failure.json",
+            {
+                "status": "failed",
+                "error": str(error),
+                "completed_at": datetime.now(
+                    local_tz
+                ).isoformat()
+            }
         )
 
         raise
-
