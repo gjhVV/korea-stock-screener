@@ -1,4 +1,2 @@
-﻿종목명,종목코드,오류
-대웅,A003090,float division by zero
-티쓰리엔터테인먼트,A204610,float division by zero
-신한알파리츠,A293940,float division by zero
+﻿종목명,종목코드,연도,오류
+대웅,A003090,,float division by zero
