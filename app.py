@@ -17,10 +17,7 @@ st.set_page_config(
 )
 
 st.title("📈 국내 주식 재무 스크리너")
-st.caption(
-    "국내 상장기업 3년 연속 매출 증가 및 "
-    "영업이익 흑자 종목 검색"
-)
+st.caption("3년 연속 매출 증가 및 영업이익 흑자 종목 검색")
 
 RESULT_DIR = Path("results")
 
@@ -54,7 +51,7 @@ with col2:
         st.rerun()
 
 st.info(
-    "검색은 GitHub Actions에서 백그라운드로 실행됩니다. "
+    "검색은 GitHub Actions에서 실행됩니다. "
     "사이트를 닫아도 검색 작업은 계속됩니다."
 )
 
@@ -183,14 +180,13 @@ if df.empty:
 if "종목명" not in df.columns:
 
     st.error(
-        "CSV에 종목명 컬럼이 없습니다. "
-        "worker.py의 결과 저장 형식을 확인해주세요."
+        "CSV에 종목명 컬럼이 없습니다."
     )
 
     st.stop()
 
 # ==========================================
-# 8. 검색 및 필터
+# 8. 종목명 검색 및 시장 선택
 # ==========================================
 
 st.subheader("🔎 종목 검색 및 조건 설정")
@@ -254,8 +250,6 @@ else:
 
 view = df.copy()
 
-# 종목명 검색
-
 if search_name:
 
     view = view[
@@ -268,8 +262,6 @@ if search_name:
         )
     ]
 
-# 시장 필터
-
 if (
     selected_market != "전체"
     and "시장" in view.columns
@@ -278,8 +270,6 @@ if (
     view = view[
         view["시장"] == selected_market
     ]
-
-# 최근 매출 증가율 숫자 변환
 
 growth_column = "최근 매출 증가율(%)"
 
@@ -302,7 +292,9 @@ if growth_column in view.columns:
         view[growth_column] >= min_growth
     ]
 
-# 정렬
+else:
+
+    min_growth = 0
 
 if sort_column:
 
@@ -354,27 +346,25 @@ total_pages = max(
     (total_items + page_size - 1) // page_size
 )
 
-# 필터 조건별 페이지 상태 구분
-
 page_key = (
     "stock_page_"
     + str(selected_market)
     + "_"
     + str(search_name)
     + "_"
-    + str(min_growth if growth_column in df.columns else 0)
+    + str(min_growth)
     + "_"
     + str(page_size)
+    + "_"
+    + str(sort_column)
 )
 
 if page_key not in st.session_state:
 
     st.session_state[page_key] = 1
 
-current_page = st.session_state[page_key]
-
 current_page = min(
-    max(1, current_page),
+    max(1, st.session_state[page_key]),
     total_pages
 )
 
@@ -470,6 +460,19 @@ page_df = view.iloc[
     start_idx:end_idx
 ].copy()
 
+# ==========================================
+# 15. 종목명 첫 번째 열 배치
+# ==========================================
+
+if "종목명" in page_df.columns:
+
+    columns = page_df.columns.tolist()
+
+    columns.remove("종목명")
+    columns.insert(0, "종목명")
+
+    page_df = page_df[columns]
+
 st.caption(
     f"전체 {total_items:,}개 중 "
     f"{start_idx + 1 if total_items else 0:,} "
@@ -477,7 +480,7 @@ st.caption(
 )
 
 # ==========================================
-# 15. 종목 테이블
+# 16. 종목 테이블
 # ==========================================
 
 if page_df.empty:
@@ -502,54 +505,145 @@ st.caption(
 )
 
 # ==========================================
-# 16. TOP 20 차트
+# 17. 매출 증가율 TOP 20 (오류 수정)
 # ==========================================
 
 st.divider()
 
 st.subheader("🏆 매출 증가율 TOP 20")
 
-if sort_column and not view.empty:
+growth_columns = [
+    "최근 매출 증가율(%)",
+    "3년 누적 매출 증가율(%)"
+]
 
-    chart = view.head(20).copy()
+available_growth = [
+    col for col in growth_columns
+    if col in view.columns
+]
 
-    if "종목명" in chart.columns:
+if not available_growth:
 
-        chart = chart.set_index("종목명")
-
-        st.bar_chart(
-            chart[sort_column]
-        )
+    st.warning(
+        "매출 증가율 데이터가 없습니다."
+    )
 
 else:
 
-    st.info(
-        "차트 데이터가 없습니다."
+    chart_column = st.selectbox(
+        "TOP 20 정렬 기준",
+        available_growth,
+        key="top20_sort"
     )
 
+    chart_df = view.copy()
+
+    chart_df[chart_column] = pd.to_numeric(
+        chart_df[chart_column],
+        errors="coerce"
+    )
+
+    chart_df = chart_df.replace(
+        [float("inf"), float("-inf")],
+        float("nan")
+    )
+
+    chart_df = chart_df.dropna(
+        subset=[chart_column, "종목명"]
+    )
+
+    chart_df["종목명"] = (
+        chart_df["종목명"].astype(str)
+    )
+
+    chart_df = chart_df.sort_values(
+        chart_column,
+        ascending=False
+    )
+
+    chart_df = chart_df.head(20).copy()
+
+    if chart_df.empty:
+
+        st.info(
+            "TOP 20 차트를 표시할 데이터가 없습니다."
+        )
+
+    else:
+
+        if "종목코드" in chart_df.columns:
+
+            chart_df["차트명"] = (
+                chart_df["종목명"]
+                + " ("
+                + chart_df["종목코드"].astype(str)
+                + ")"
+            )
+
+        else:
+
+            chart_df["차트명"] = (
+                chart_df["종목명"]
+            )
+
+        chart_data = chart_df.set_index(
+            "차트명"
+        )[[chart_column]]
+
+        st.bar_chart(
+            chart_data,
+            horizontal=True
+        )
+
+        display_columns = [
+            col for col in [
+                "종목명",
+                "종목코드",
+                "시장",
+                "최근 매출 증가율(%)",
+                "3년 누적 매출 증가율(%)"
+            ]
+            if col in chart_df.columns
+        ]
+
+        st.dataframe(
+            chart_df[display_columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
 # ==========================================
-# 17. CSV 다운로드
+# 18. CSV 다운로드
 # ==========================================
 
 st.divider()
 
 st.subheader("📥 검색 결과 다운로드")
 
-csv_data = view.to_csv(
-    index=False,
-    encoding="utf-8-sig"
-)
+csv_data = view.copy()
+
+if "종목명" in csv_data.columns:
+
+    columns = csv_data.columns.tolist()
+
+    columns.remove("종목명")
+    columns.insert(0, "종목명")
+
+    csv_data = csv_data[columns]
 
 st.download_button(
     label="📥 현재 검색 결과 CSV 다운로드",
-    data=csv_data,
+    data=csv_data.to_csv(
+        index=False,
+        encoding="utf-8-sig"
+    ),
     file_name="국내주식_재무검색결과.csv",
     mime="text/csv",
     use_container_width=True
 )
 
 # ==========================================
-# 18. API 오류 확인
+# 19. API 오류 확인
 # ==========================================
 
 with st.expander("🔎 API 조회 오류 확인"):
@@ -586,7 +680,7 @@ with st.expander("🔎 API 조회 오류 확인"):
         )
 
 # ==========================================
-# 19. 데이터 안내
+# 20. 하단 안내
 # ==========================================
 
 st.divider()
