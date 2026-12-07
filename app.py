@@ -72,6 +72,31 @@ def move_name_first(data):
     return data
 
 
+def format_completed_time(value):
+    """검색 완료 시간을 간결하게 표시"""
+
+    if value is None:
+        return "-"
+
+    value = str(value).strip()
+
+    if not value or value.lower() in ["none", "nan"]:
+        return "-"
+
+    try:
+        # ISO 형식 날짜 처리
+        dt = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+
+        return dt.strftime("%Y-%m-%d %H:%M")
+
+    except (ValueError, TypeError):
+
+        # 일반 문자열이면 길이를 제한하지 않고 원본 유지
+        return value
+
+
 # ==========================================
 # 3. 상단 메뉴
 # ==========================================
@@ -162,7 +187,7 @@ if INFO_FILE.exists():
         )
 
 # ==========================================
-# 7. 검색 실행 정보 - 개선 디자인
+# 7. 검색 실행 정보 - 컴팩트 디자인
 # ==========================================
 
 st.markdown(
@@ -171,30 +196,29 @@ st.markdown(
 
     /* 검색 실행 정보 카드 */
     div[data-testid="stMetric"] {
-        padding: 6px 9px !important;
+        padding: 5px 8px !important;
         background-color: rgba(128, 128, 128, 0.07);
         border-radius: 7px;
-        min-height: 66px;
+        min-height: 58px;
     }
 
     /* 항목 제목 */
     div[data-testid="stMetricLabel"] {
         font-size: 11px !important;
-        white-space: normal !important;
     }
 
-    /* 숫자 및 값 */
+    /* 기본 숫자 */
     div[data-testid="stMetricValue"] {
         font-size: 18px !important;
         white-space: normal !important;
-        overflow-wrap: anywhere !important;
-        word-break: break-word !important;
     }
 
-    /* 작은 화면에서도 값이 잘리지 않도록 */
-    div[data-testid="stMetricValue"] > div {
-        white-space: normal !important;
-        overflow-wrap: anywhere !important;
+    /* 완료 시간만 작게 */
+    div[data-testid="stColumn"]:last-child
+    div[data-testid="stMetricValue"] {
+        font-size: 13px !important;
+        line-height: 1.4 !important;
+        white-space: nowrap !important;
     }
 
     </style>
@@ -204,7 +228,7 @@ st.markdown(
 
 st.markdown("##### 📋 검색 실행 정보")
 
-# 첫 번째 줄: 4개 항목
+# 첫 번째 줄
 a, b, c, d = st.columns(4)
 
 a.metric(
@@ -227,7 +251,7 @@ d.metric(
     str(info.get('market', '-'))
 )
 
-# 두 번째 줄: 검색 연도와 완료 시간
+# 두 번째 줄
 e, f = st.columns([1, 2])
 
 e.metric(
@@ -237,7 +261,9 @@ e.metric(
 
 f.metric(
     "검색 완료 시간",
-    str(info.get('completed_at', '-'))
+    format_completed_time(
+        info.get('completed_at', '-')
+    )
 )
 
 if info.get("status") == "failed":
