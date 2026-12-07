@@ -1,0 +1,21 @@
+{
+  "fields": [
+    "basDt",
+    "crno",
+    "bizYear",
+    "fnclDcd",
+    "fnclDcdNm",
+    "enpSaleAmt",
+    "enpBzopPft",
+    "iclsPalClcAmt",
+    "enpCrtmNpf",
+    "enpTastAmt",
+    "enpTdbtAmt",
+    "enpTcptAmt",
+    "enpCptlAmt",
+    "fnclDebtRto",
+    "curCd"
+  ],
+  "fnclDcd": "110",
+  "fnclDcdNm": "연결요약재무제표"
+}

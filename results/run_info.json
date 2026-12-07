@@ -1,0 +1,15 @@
+{
+  "status": "success",
+  "completed_at": "2026-12-07T23:04:31.580637+09:00",
+  "years": [
+    2023,
+    2024,
+    2025
+  ],
+  "market": "ALL",
+  "total_stocks": 2662,
+  "matched_stocks": 557,
+  "error_count": 3,
+  "estimated_financial_calls": 7986,
+  "workers": 6
+}
