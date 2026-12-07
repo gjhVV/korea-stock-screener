@@ -30,9 +30,9 @@ KRX_URL = (
 FIN_KEY = os.getenv("FIN_API_KEY", "").strip()
 KRX_KEY = os.getenv("KRX_API_KEY", "").strip()
 
-MAX_WORKERS = 6
+MAX_WORKERS = 10
 PAGE_SIZE = 1000
-REQUEST_INTERVAL = 0.10
+REQUEST_INTERVAL = 0.05
 MAX_RETRIES = 2
 
 RESULT_DIR = Path("results")
@@ -42,11 +42,13 @@ KST = timezone(timedelta(hours=9))
 
 thread_local = threading.local()
 rate_lock = threading.Lock()
+checkpoint_lock = threading.Lock()
+
 last_request_time = 0.0
 
 
 # =====================================================
-# 2. 예외 및 로그
+# 2. 로그 및 파일 저장
 # =====================================================
 
 class FatalAPIError(Exception):
@@ -58,28 +60,33 @@ def log(message):
     print(f"{now} {message}", flush=True)
 
 
-def save_json(filename, data):
+def atomic_json(filename, data):
+
     path = RESULT_DIR / filename
+    temp = path.with_name(path.name + ".tmp")
 
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(
-            data,
-            f,
-            ensure_ascii=False,
-            indent=2
-        )
+    with open(temp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+    os.replace(temp, path)
 
 
-def save_errors(errors):
-    if errors:
-        pd.DataFrame(errors).to_csv(
-            RESULT_DIR / "errors.csv",
-            index=False,
-            encoding="utf-8-sig"
-        )
+def atomic_csv(filename, df):
+
+    path = RESULT_DIR / filename
+    temp = path.with_name(path.stem + ".tmp.csv")
+
+    df.to_csv(
+        temp,
+        index=False,
+        encoding="utf-8-sig"
+    )
+
+    os.replace(temp, path)
 
 
 def clean_error(error, key=None):
+
     message = str(error)
 
     if key:
@@ -95,7 +102,7 @@ def clean_error(error, key=None):
 
 
 # =====================================================
-# 3. HTTP 세션
+# 3. HTTP 세션 및 요청 제한
 # =====================================================
 
 def get_session():
@@ -105,7 +112,7 @@ def get_session():
         session = requests.Session()
 
         session.headers.update({
-            "User-Agent": "KoreaStockScreener/3.0",
+            "User-Agent": "KoreaStockScreener/5.0",
             "Accept": "application/json"
         })
 
@@ -139,12 +146,28 @@ def wait_for_rate_limit():
 def parse_response(data):
 
     if not isinstance(data, dict):
-        raise RuntimeError("API 응답 형식이 올바르지 않습니다.")
+        raise RuntimeError("API 응답 형식 오류")
+
+    service_error = data.get(
+        "OpenAPI_ServiceResponse"
+    )
+
+    if isinstance(service_error, dict):
+
+        header = service_error.get(
+            "cmmMsgHeader", {}
+        )
+
+        raise FatalAPIError(
+            str(header.get("errMsg", "API 오류"))
+            + " "
+            + str(header.get("returnAuthMsg", ""))
+        )
 
     response = data.get("response", data)
 
     if not isinstance(response, dict):
-        raise RuntimeError("response 데이터가 없습니다.")
+        raise RuntimeError("response 데이터 오류")
 
     header = response.get("header", {})
 
@@ -161,7 +184,7 @@ def parse_response(data):
         if code not in ("00", "0"):
 
             raise RuntimeError(
-                f"API 오류코드 {code}: {message}"
+                f"API 오류 {code}: {message}"
             )
 
     body = response.get("body", {})
@@ -172,7 +195,9 @@ def parse_response(data):
     items = body.get("items", {})
 
     if not isinstance(items, dict):
-        return [], int(body.get("totalCount", 0) or 0)
+        return [], int(
+            body.get("totalCount", 0) or 0
+        )
 
     rows = items.get("item", [])
 
@@ -197,7 +222,7 @@ def request_api(url, key, params=None, api_name="API"):
 
     if not key:
         raise FatalAPIError(
-            f"{api_name}: 인증키가 등록되지 않았습니다."
+            f"{api_name}: 인증키가 없습니다."
         )
 
     query = {
@@ -207,7 +232,6 @@ def request_api(url, key, params=None, api_name="API"):
     }
 
     session = get_session()
-
     last_error = None
 
     for attempt in range(MAX_RETRIES + 1):
@@ -225,7 +249,6 @@ def request_api(url, key, params=None, api_name="API"):
             if response.status_code in (401, 403):
 
                 body = response.text[:1000]
-
                 body = body.replace(key, "***")
 
                 raise FatalAPIError(
@@ -255,17 +278,8 @@ def request_api(url, key, params=None, api_name="API"):
                     f"{response.text[:500]}"
                 )
 
-            try:
-                data = response.json()
+            data = response.json()
 
-            except ValueError:
-
-                raise RuntimeError(
-                    f"{api_name} JSON 변환 실패: "
-                    f"{response.text[:500]}"
-                )
-
-            # 응답 코드 검증
             parse_response(data)
 
             return data
@@ -340,9 +354,7 @@ def fetch_krx_pages(bas_dt):
         page += 1
 
         if page > 100:
-            raise RuntimeError(
-                "KRX 페이지 조회 한도 초과"
-            )
+            raise RuntimeError("KRX 페이지 초과")
 
     return all_rows
 
@@ -366,10 +378,12 @@ def get_krx_stocks():
             rows = fetch_krx_pages(bas_dt)
 
             if rows:
+
                 log(
                     f"KRX 기준일 {bas_dt}: "
                     f"{len(rows):,}건"
                 )
+
                 break
 
         except FatalAPIError:
@@ -377,14 +391,10 @@ def get_krx_stocks():
 
         except Exception as error:
 
-            log(
-                f"KRX {bas_dt} 조회 실패: {error}"
-            )
+            log(f"KRX 조회 실패: {error}")
 
     if not rows:
-        raise RuntimeError(
-            "KRX 종목정보를 가져오지 못했습니다."
-        )
+        raise RuntimeError("KRX 종목 조회 실패")
 
     df = pd.DataFrame(rows)
 
@@ -402,8 +412,7 @@ def get_krx_stocks():
 
     if missing:
         raise RuntimeError(
-            "KRX 응답 필드 누락: "
-            + ", ".join(missing)
+            "KRX 필드 누락: " + ", ".join(missing)
         )
 
     df = df.dropna(
@@ -425,17 +434,11 @@ def get_krx_stocks():
     )
 
     df = df[
-        df["mrktCtg"].isin([
-            "KOSPI",
-            "KOSDAQ"
-        ])
+        df["mrktCtg"].isin(["KOSPI", "KOSDAQ"])
     ]
 
     df = df[
-        df["crno"].str.fullmatch(
-            r"\d{13}",
-            na=False
-        )
+        df["crno"].str.fullmatch(r"\d{13}", na=False)
     ]
 
     df = df.drop_duplicates(
@@ -502,7 +505,7 @@ def get_company_financial(crno, year):
 
 
 # =====================================================
-# 8. 숫자 및 재무제표 처리
+# 8. 재무 데이터 처리
 # =====================================================
 
 def get_number(value):
@@ -573,104 +576,99 @@ def extract_financial(rows):
 
 
 # =====================================================
-# 9. API 사전 점검
+# 9. 중간 저장
+# =====================================================
+
+def save_checkpoint(path, run_key, stock, financials):
+
+    record = {
+        "run_key": run_key,
+        "code": str(stock["srtnCd"]),
+        "stock": stock,
+        "financials": financials
+    }
+
+    with checkpoint_lock:
+
+        with open(path, "a", encoding="utf-8") as f:
+
+            f.write(
+                json.dumps(
+                    record,
+                    ensure_ascii=False
+                ) + "\n"
+            )
+
+            f.flush()
+
+
+def load_checkpoint(path, run_key):
+
+    cached = {}
+
+    if not path.exists():
+        return cached
+
+    with open(path, "r", encoding="utf-8") as f:
+
+        for line in f:
+
+            try:
+
+                record = json.loads(line)
+
+                if record.get("run_key") != run_key:
+                    continue
+
+                code = str(record["code"])
+
+                cached[code] = record
+
+            except Exception:
+                continue
+
+    return cached
+
+
+# =====================================================
+# 10. API 사전 점검
 # =====================================================
 
 def preflight(stocks, years):
 
-    log("================================")
-    log("금융위원회 API 사전 점검")
-    log("================================")
+    stock = stocks.iloc[0].to_dict()
 
-    errors = []
+    log(
+        f"API 사전 점검: {stock['itmsNm']}"
+    )
 
-    # 여러 기업을 순서대로 점검합니다.
-    # 빈 데이터는 인증 실패와 구분합니다.
-    sample_count = min(3, len(stocks))
+    financials = {}
 
-    for index in range(sample_count):
+    for year in years:
 
-        stock = stocks.iloc[index]
-
-        crno = str(stock["crno"])
-
-        log(
-            f"사전 점검 기업 "
-            f"{index + 1}/{sample_count}: "
-            f"{stock['itmsNm']}"
+        rows = get_company_financial(
+            stock["crno"],
+            year
         )
 
-        for year in years:
+        financials[str(year)] = (
+            extract_financial(rows)
+        )
 
-            try:
+        log(
+            f"{year}년 응답 정상: {len(rows)}건"
+        )
 
-                rows = get_company_financial(
-                    crno,
-                    year
-                )
-
-                log(
-                    f"{year}년 API 응답 정상: "
-                    f"{len(rows)}건"
-                )
-
-                if rows and index == 0:
-
-                    sample = rows[0]
-
-                    save_json(
-                        "api_sample.json",
-                        {
-                            "fields": list(sample.keys()),
-                            "fnclDcd": sample.get("fnclDcd"),
-                            "fnclDcdNm": sample.get("fnclDcdNm")
-                        }
-                    )
-
-            except Exception as error:
-
-                message = clean_error(
-                    error,
-                    FIN_KEY
-                )
-
-                errors.append({
-                    "종목명": stock["itmsNm"],
-                    "종목코드": stock["srtnCd"],
-                    "연도": year,
-                    "오류": message
-                })
-
-                save_errors(errors)
-
-                save_json(
-                    "failure.json",
-                    {
-                        "status": "failed",
-                        "stage": "preflight",
-                        "errors": errors
-                    }
-                )
-
-                raise RuntimeError(
-                    "API 사전 점검 실패. "
-                    "전체 검색을 중단합니다. "
-                    + message
-                )
-
-    log("금융위원회 API 사전 점검 완료")
+    return stock, financials
 
 
 # =====================================================
-# 10. 기업별 재무정보 수집
+# 11. 기업별 병렬 조회
 # =====================================================
 
 def collect_company(stock, years):
 
-    crno = str(stock["crno"])
-
     financials = {}
-
     errors = []
 
     for year in years:
@@ -678,18 +676,20 @@ def collect_company(stock, years):
         try:
 
             rows = get_company_financial(
-                crno,
+                stock["crno"],
                 year
             )
 
-            financials[year] = extract_financial(rows)
+            financials[str(year)] = (
+                extract_financial(rows)
+            )
 
         except FatalAPIError:
             raise
 
         except Exception as error:
 
-            financials[year] = {}
+            financials[str(year)] = {}
 
             errors.append({
                 "종목명": stock["itmsNm"],
@@ -702,34 +702,35 @@ def collect_company(stock, years):
 
 
 # =====================================================
-# 11. 3개년 조건 분석
+# 12. 매출 증가 및 영업이익 흑자 분석
 # =====================================================
 
 def analyze_company(stock, financials, years):
 
     for year in years:
 
-        if not financials.get(year):
+        if not financials.get(str(year)):
             return None
 
-    # 동일한 재무제표 기준 사용
     if all(
-        "연결" in financials[y]
+        "연결" in financials[str(y)]
         for y in years
     ):
+
         basis = "연결"
 
     elif all(
-        "별도" in financials[y]
+        "별도" in financials[str(y)]
         for y in years
     ):
+
         basis = "별도"
 
     else:
         return None
 
     rows = [
-        financials[y][basis]
+        financials[str(y)][basis]
         for y in years
     ]
 
@@ -743,13 +744,11 @@ def analyze_company(stock, financials, years):
         for row in rows
     ]
 
-    # 3년 연속 매출 증가
     if not (
         sales[0] < sales[1] < sales[2]
     ):
         return None
 
-    # 3년 연속 영업이익 흑자
     if not all(
         profit > 0
         for profit in profits
@@ -765,16 +764,12 @@ def analyze_company(stock, financials, years):
 
     for index, year in enumerate(years):
 
-        result[
-            f"{year} 매출(억원)"
-        ] = round(
+        result[f"{year} 매출(억원)"] = round(
             sales[index] / 1e8,
             2
         )
 
-        result[
-            f"{year} 영업이익(억원)"
-        ] = round(
+        result[f"{year} 영업이익(억원)"] = round(
             profits[index] / 1e8,
             2
         )
@@ -793,7 +788,51 @@ def analyze_company(stock, financials, years):
 
 
 # =====================================================
-# 12. 메인 실행
+# 13. 결과 저장
+# =====================================================
+
+def save_results(results, errors, years, market, total):
+
+    df = pd.DataFrame(results)
+
+    if not df.empty:
+
+        df = df.sort_values(
+            "3년 누적 매출 증가율(%)",
+            ascending=False
+        )
+
+    atomic_csv("latest.csv", df)
+
+    error_df = pd.DataFrame(
+        errors,
+        columns=["종목명", "종목코드", "연도", "오류"]
+    )
+
+    atomic_csv("errors.csv", error_df)
+
+    atomic_json(
+        "latest.json",
+        results
+    )
+
+    atomic_json(
+        "run_info.json",
+        {
+            "status": "running",
+            "updated_at": datetime.now(KST).isoformat(),
+            "years": years,
+            "market": market,
+            "total_stocks": total,
+            "matched_stocks": len(df),
+            "error_count": len(errors),
+            "workers": MAX_WORKERS
+        }
+    )
+
+
+# =====================================================
+# 14. 메인
 # =====================================================
 
 def main():
@@ -808,12 +847,13 @@ def main():
 
     parser.add_argument(
         "--market",
-        choices=[
-            "ALL",
-            "KOSPI",
-            "KOSDAQ"
-        ],
+        choices=["ALL", "KOSPI", "KOSDAQ"],
         default="ALL"
+    )
+
+    parser.add_argument(
+        "--resume",
+        action="store_true"
     )
 
     args = parser.parse_args()
@@ -824,11 +864,19 @@ def main():
         args.end_year
     ]
 
+    run_key = f"{args.market}_{args.end_year}"
+
+    checkpoint_path = (
+        RESULT_DIR / f"checkpoint_{run_key}.jsonl"
+    )
+
     log("================================")
     log("국내 주식 백그라운드 검색 시작")
     log(f"검색연도: {years}")
     log(f"시장: {args.market}")
     log(f"동시 조회: {MAX_WORKERS}")
+    log(f"요청 간격: {REQUEST_INTERVAL}")
+    log(f"이어 검색: {args.resume}")
     log("================================")
 
     if not FIN_KEY or not KRX_KEY:
@@ -837,7 +885,7 @@ def main():
             "GitHub Secrets 인증키를 확인하세요."
         )
 
-    # 1. KRX 종목 조회
+    # 1. 종목 조회
     stocks = get_krx_stocks()
 
     if args.market != "ALL":
@@ -850,49 +898,109 @@ def main():
 
     total = len(stocks)
 
-    log(
-        f"검색 대상 종목: {total:,}개"
-    )
+    log(f"검색 대상 종목: {total:,}개")
 
     if total == 0:
-        raise RuntimeError(
-            "검색할 종목이 없습니다."
-        )
+        raise RuntimeError("검색 대상 없음")
 
-    # 2. API 사전 점검
-    preflight(
-        stocks,
-        years
+    # 2. 체크포인트
+    if not args.resume and checkpoint_path.exists():
+
+        checkpoint_path.unlink()
+
+    cached = load_checkpoint(
+        checkpoint_path,
+        run_key
     )
-
-    # 3. 전체 검색
-    estimated_calls = total * len(years)
 
     log(
-        f"예상 재무정보 호출: "
-        f"{estimated_calls:,}회"
+        f"기존 완료 데이터: {len(cached):,}개"
     )
 
+    # 3. 사전 점검
+    if not cached:
+
+        stock, financials = preflight(
+            stocks,
+            years
+        )
+
+        save_checkpoint(
+            checkpoint_path,
+            run_key,
+            stock,
+            financials
+        )
+
+        cached[str(stock["srtnCd"])] = {
+            "stock": stock,
+            "financials": financials
+        }
+
+    # 4. 기존 데이터로 결과 복구
     results = []
     errors = []
 
     completed = 0
-    matched = 0
 
-    log("전체 종목 검색 시작")
+    for _, row in stocks.iterrows():
 
-    with ThreadPoolExecutor(
+        stock = row.to_dict()
+        code = str(stock["srtnCd"])
+
+        record = cached.get(code)
+
+        if record is None:
+            continue
+
+        result = analyze_company(
+            stock,
+            record["financials"],
+            years
+        )
+
+        if result:
+            results.append(result)
+
+        completed += 1
+
+    matched = len(results)
+
+    pending = [
+        row.to_dict()
+        for _, row in stocks.iterrows()
+        if str(row["srtnCd"]) not in cached
+    ]
+
+    log(
+        f"기존 결과 복구: {completed:,}개"
+    )
+
+    log(
+        f"신규 검색 대상: {len(pending):,}개"
+    )
+
+    estimated_calls = len(pending) * len(years)
+
+    log(
+        f"예상 신규 재무정보 호출: {estimated_calls:,}회"
+    )
+
+    # 5. 병렬 검색
+    executor = ThreadPoolExecutor(
         max_workers=MAX_WORKERS
-    ) as executor:
+    )
 
-        futures = {
-            executor.submit(
-                collect_company,
-                row,
-                years
-            ): row
-            for _, row in stocks.iterrows()
-        }
+    futures = {
+        executor.submit(
+            collect_company,
+            stock,
+            years
+        ): stock
+        for stock in pending
+    }
+
+    try:
 
         for future in as_completed(futures):
 
@@ -904,29 +1012,33 @@ def main():
                     future.result()
                 )
 
-                errors.extend(company_errors)
+                if company_errors:
 
-                result = analyze_company(
-                    stock,
-                    financials,
-                    years
-                )
+                    errors.extend(company_errors)
 
-                if result:
-                    results.append(result)
-                    matched += 1
+                else:
 
-            except FatalAPIError as error:
+                    # 오류가 없는 기업만 완료 처리
+                    save_checkpoint(
+                        checkpoint_path,
+                        run_key,
+                        stock,
+                        financials
+                    )
 
-                executor.shutdown(
-                    wait=False,
-                    cancel_futures=True
-                )
+                    result = analyze_company(
+                        stock,
+                        financials,
+                        years
+                    )
 
-                raise RuntimeError(
-                    "치명적인 API 오류로 검색 중단: "
-                    + clean_error(error, FIN_KEY)
-                )
+                    if result:
+                        results.append(result)
+
+                completed += 1
+
+            except FatalAPIError:
+                raise
 
             except Exception as error:
 
@@ -936,12 +1048,22 @@ def main():
                     "오류": clean_error(error, FIN_KEY)
                 })
 
-            completed += 1
+                completed += 1
 
             if (
-                completed % 25 == 0
+                completed % 50 == 0
                 or completed == total
             ):
+
+                matched = len(results)
+
+                save_results(
+                    results,
+                    errors,
+                    years,
+                    args.market,
+                    total
+                )
 
                 log(
                     f"검색 진행: {completed:,}/{total:,} "
@@ -949,72 +1071,79 @@ def main():
                     f"· 오류: {len(errors):,}"
                 )
 
-    # 4. 결과 저장
-    result_df = pd.DataFrame(results)
+    except Exception:
 
-    if not result_df.empty:
+        for future in futures:
+            future.cancel()
 
-        result_df = result_df.sort_values(
-            "3년 누적 매출 증가율(%)",
-            ascending=False
+        raise
+
+    finally:
+
+        executor.shutdown(
+            wait=True,
+            cancel_futures=True
         )
 
-    result_df.to_csv(
-        RESULT_DIR / "latest.csv",
-        index=False,
-        encoding="utf-8-sig"
+    # 6. 최종 저장
+    save_results(
+        results,
+        errors,
+        years,
+        args.market,
+        total
     )
 
-    save_errors(errors)
-
-    # 5. 실행 정보
-    info = {
-        "status": "success",
-        "completed_at": datetime.now(KST).isoformat(),
-        "years": years,
-        "market": args.market,
-        "total_stocks": total,
-        "matched_stocks": len(result_df),
-        "error_count": len(errors),
-        "estimated_financial_calls": estimated_calls,
-        "workers": MAX_WORKERS
-    }
-
-    save_json(
+    atomic_json(
         "run_info.json",
-        info
+        {
+            "status": "success",
+            "completed_at": datetime.now(KST).isoformat(),
+            "years": years,
+            "market": args.market,
+            "total_stocks": total,
+            "matched_stocks": len(results),
+            "error_count": len(errors),
+            "workers": MAX_WORKERS
+        }
+    )
+
+    # 7. 오류 종목 재조회 목록
+    retry_df = pd.DataFrame(errors)
+
+    if not retry_df.empty:
+
+        if "종목코드" in retry_df.columns:
+
+            retry_df = retry_df.drop_duplicates(
+                subset=["종목코드"]
+            )
+
+    atomic_csv(
+        "retry_list.csv",
+        retry_df
     )
 
     log("================================")
     log("검색 완료")
     log(f"검색 대상: {total:,}개")
-    log(f"조건 충족: {len(result_df):,}개")
+    log(f"조건 충족: {len(results):,}개")
     log(f"오류: {len(errors):,}개")
     log("================================")
 
 
-# =====================================================
-# 13. 실행
-# =====================================================
-
 if __name__ == "__main__":
 
     try:
-
         main()
 
     except Exception as error:
 
-        message = clean_error(
-            error,
-            FIN_KEY
-        )
+        message = clean_error(error, FIN_KEY)
 
-        log(
-            "검색 실패: " + message
-        )
+        log("검색 실패: " + message)
 
-        save_json(
+        atomic_json(
             "failure.json",
             {
                 "status": "failed",
