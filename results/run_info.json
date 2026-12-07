@@ -1,6 +1,6 @@
 {
-  "status": "running",
-  "updated_at": "2026-12-07T23:41:13.797040+09:00",
+  "status": "success",
+  "completed_at": "2026-12-08T01:42:22.472696+09:00",
   "years": [
     2023,
     2024,
@@ -8,7 +8,9 @@
   ],
   "market": "ALL",
   "total_stocks": 2662,
-  "matched_stocks": 154,
-  "error_count": 1,
-  "workers": 10
+  "completed_stocks": 2662,
+  "matched_stocks": 557,
+  "error_count": 0,
+  "workers": 3,
+  "request_interval": 1.0
 }
