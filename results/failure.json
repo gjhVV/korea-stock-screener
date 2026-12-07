@@ -1,5 +1,6 @@
 {
   "status": "failed",
-  "completed_at": "2026-12-07T23:41:16.978782+09:00",
-  "error": "FIN HTTP 429: API 호출 한도 초과"
+  "version": "7.0",
+  "completed_at": "2026-12-07T23:58:20.205003+09:00",
+  "error": "float division by zero"
 }
