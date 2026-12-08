@@ -9,18 +9,19 @@ import pandas as pd
 import streamlit as st
 
 
-# =====================================================
+# =========================================================
 # 1. 기본 설정
-# =====================================================
+# =========================================================
 
 st.set_page_config(
-    page_title="국내 주식 통합 재무 대시보드",
+    page_title="국내 주식 통합 재무 분석 시스템",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
-RESULT_DIR = Path("results")
+BASE_DIR = Path(__file__).resolve().parent
+RESULT_DIR = BASE_DIR / "results"
 
 ANNUAL_FILE = RESULT_DIR / "latest.csv"
 QUARTERLY_FILE = RESULT_DIR / "latest_quarterly.csv"
@@ -34,14 +35,14 @@ ACTIONS_URL = (
 )
 
 
-# =====================================================
+# =========================================================
 # 2. 화면 디자인
-# =====================================================
+# =========================================================
 
 st.markdown("""
 <style>
 .block-container {
-    padding-top: 1.5rem;
+    padding-top: 1.2rem;
     padding-bottom: 3rem;
 }
 
@@ -49,7 +50,7 @@ div[data-testid="stMetric"] {
     background: rgba(128,128,128,0.07);
     border: 1px solid rgba(128,128,128,0.15);
     padding: 15px;
-    border-radius: 10px;
+    border-radius: 12px;
 }
 
 div[data-testid="stMetricValue"] {
@@ -60,32 +61,42 @@ section[data-testid="stSidebar"] {
     min-width: 260px;
 }
 
+h1 {
+    font-weight: 800;
+}
+
+.stDataFrame {
+    width: 100%;
+}
 </style>
 """, unsafe_allow_html=True)
 
 
-# =====================================================
-# 3. 공통 함수
-# =====================================================
+# =========================================================
+# 3. 공통 데이터 처리 함수
+# =========================================================
+
+def empty_df():
+    return pd.DataFrame()
+
 
 def read_csv_safe(path):
-    """CSV 파일 안전하게 읽기"""
 
     if not path.exists():
-        return pd.DataFrame()
+        return empty_df()
 
     for encoding in ["utf-8-sig", "utf-8", "cp949"]:
 
         try:
             return pd.read_csv(
                 path,
-                encoding=encoding
+                encoding=encoding,
+                low_memory=False
             )
-
         except Exception:
             continue
 
-    return pd.DataFrame()
+    return empty_df()
 
 
 def read_json_safe(path):
@@ -118,10 +129,7 @@ def to_number(series):
             "NaN": np.nan
         }),
         errors="coerce"
-    ).replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
+    ).replace([np.inf, -np.inf], np.nan)
 
 
 def clean_code(value):
@@ -133,26 +141,13 @@ def clean_code(value):
 
     value = re.sub(r"\.0$", "", value)
 
-    if value.lower() in ("nan", "none", ""):
+    if value in ("", "nan", "None"):
         return ""
 
-    return value.zfill(6)
+    if value.isdigit():
+        return value.zfill(6)
 
-
-def format_time(value):
-
-    if not value:
-        return "-"
-
-    try:
-        dt = datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")
-        )
-
-        return dt.strftime("%Y-%m-%d %H:%M")
-
-    except Exception:
-        return str(value)
+    return value
 
 
 def safe_growth(current, previous):
@@ -168,36 +163,32 @@ def safe_growth(current, previous):
     ) * 100
 
 
-def empty_with_columns(columns):
+def format_time(value):
 
-    return pd.DataFrame(columns=columns)
+    if not value:
+        return "-"
 
+    try:
+        return datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        ).strftime("%Y-%m-%d %H:%M")
 
-def ensure_columns(df, columns):
-
-    df = df.copy()
-
-    for col in columns:
-
-        if col not in df.columns:
-            df[col] = np.nan
-
-    return df
+    except Exception:
+        return str(value)
 
 
-def safe_unique_count(df, column):
+def safe_sort(df, column, ascending=False):
 
     if df.empty or column not in df.columns:
-        return 0
+        return df.copy()
 
-    return df[column].nunique()
+    result = df.copy()
+    result[column] = to_number(result[column])
 
-
-def download_csv(df):
-
-    return df.to_csv(
-        index=False,
-        encoding="utf-8-sig"
+    return result.sort_values(
+        column,
+        ascending=ascending,
+        na_position="last"
     )
 
 
@@ -212,184 +203,202 @@ def load_data():
     )
 
 
-# =====================================================
-# 4. 연간 데이터 정규화
-# =====================================================
+# =========================================================
+# 4. 연간 재무 데이터 정규화
+# =========================================================
 
 def normalize_annual(df):
 
-    columns = [
-        "종목명",
-        "종목코드",
-        "시장",
-        "재무제표",
-        "연도",
-        "매출(억원)",
-        "영업이익(억원)",
-        "매출 증가율(%)",
-        "영업이익 증가율(%)"
-    ]
-
     if df.empty:
-        return empty_with_columns(columns)
+        return empty_df()
 
     df = df.copy()
 
-    if "종목코드" not in df.columns:
-        return empty_with_columns(columns)
+    required = ["종목코드"]
 
-    if "종목명" not in df.columns:
-        df["종목명"] = df["종목코드"]
-
-    if "시장" not in df.columns:
-        df["시장"] = ""
-
-    if "재무제표" not in df.columns:
-        df["재무제표"] = ""
+    if any(c not in df.columns for c in required):
+        return empty_df()
 
     df["종목코드"] = df["종목코드"].apply(clean_code)
 
-    df = df[df["종목코드"] != ""].copy()
+    df = df[df["종목코드"] != ""]
 
-    metric_columns = [
-        c for c in df.columns
-        if re.match(
-            r"^\d{4} (매출|영업이익)\(억원\)$",
-            str(c)
-        )
-    ]
+    metric_pattern = re.compile(
+        r"^(\d{4})\s+(매출|영업이익)\(억원\)$"
+    )
 
-    years = sorted({
-        int(re.match(r"^(\d{4})", c).group(1))
-        for c in metric_columns
-    })
+    metric_map = {}
+
+    for col in df.columns:
+
+        match = metric_pattern.match(str(col))
+
+        if match:
+            year = int(match.group(1))
+            metric = match.group(2)
+
+            metric_map.setdefault(year, {})[metric] = col
 
     records = []
 
-    # 기존 가로형 데이터
-    if years:
+    for _, row in df.iterrows():
 
-        for _, row in df.iterrows():
+        for year, columns in metric_map.items():
 
-            for year in years:
+            sales_col = columns.get("매출")
+            profit_col = columns.get("영업이익")
 
-                sales_col = f"{year} 매출(억원)"
-                profit_col = f"{year} 영업이익(억원)"
+            sales = (
+                row.get(sales_col)
+                if sales_col else np.nan
+            )
 
-                records.append({
-                    "종목명": row.get("종목명", ""),
-                    "종목코드": row["종목코드"],
-                    "시장": row.get("시장", ""),
-                    "재무제표": row.get("재무제표", ""),
-                    "연도": year,
-                    "매출(억원)": pd.to_numeric(
-                        row.get(sales_col, np.nan),
-                        errors="coerce"
-                    ),
-                    "영업이익(억원)": pd.to_numeric(
-                        row.get(profit_col, np.nan),
-                        errors="coerce"
-                    )
-                })
+            profit = (
+                row.get(profit_col)
+                if profit_col else np.nan
+            )
 
-        result = pd.DataFrame(records)
+            records.append({
+                "종목명": row.get("종목명", ""),
+                "종목코드": row["종목코드"],
+                "시장": row.get("시장", ""),
+                "재무제표": row.get("재무제표", ""),
+                "연도": year,
+                "매출(억원)": pd.to_numeric(
+                    sales, errors="coerce"
+                ),
+                "영업이익(억원)": pd.to_numeric(
+                    profit, errors="coerce"
+                )
+            })
 
-    # 이미 세로형인 데이터
-    elif "연도" in df.columns:
-
-        required = [
-            "매출(억원)",
-            "영업이익(억원)"
-        ]
-
-        if not all(c in df.columns for c in required):
-            return empty_with_columns(columns)
-
-        result = df[
-            [
-                "종목명",
-                "종목코드",
-                "시장",
-                "재무제표",
-                "연도",
-                "매출(억원)",
-                "영업이익(억원)"
-            ]
-        ].copy()
-
-    else:
-
-        return empty_with_columns(columns)
+    result = pd.DataFrame(records)
 
     if result.empty:
-        return empty_with_columns(columns)
-
-    result["종목코드"] = result["종목코드"].apply(clean_code)
-
-    result["연도"] = pd.to_numeric(
-        result["연도"],
-        errors="coerce"
-    )
-
-    result["매출(억원)"] = to_number(
-        result["매출(억원)"]
-    )
-
-    result["영업이익(억원)"] = to_number(
-        result["영업이익(억원)"]
-    )
-
-    result = result.dropna(
-        subset=["연도"]
-    )
-
-    result["연도"] = result["연도"].astype(int)
-
-    result = result.sort_values(
-        ["종목코드", "연도"]
-    )
+        return empty_df()
 
     result = result.drop_duplicates(
-        ["종목코드", "연도"],
+        subset=["종목코드", "연도", "재무제표"],
         keep="last"
     )
 
-    result["매출 증가율(%)"] = (
-        result.groupby("종목코드")["매출(억원)"]
-        .pct_change(fill_method=None) * 100
+    return result.sort_values(
+        ["종목코드", "연도"]
+    ).reset_index(drop=True)
+
+
+# =========================================================
+# 5. 연간 성장률 계산
+# =========================================================
+
+def calculate_annual_growth(df):
+
+    if df.empty:
+        return empty_df()
+
+    df = df.copy()
+
+    df = df.sort_values(
+        ["종목코드", "연도"]
     )
 
-    result["영업이익 증가율(%)"] = (
-        result.groupby("종목코드")["영업이익(억원)"]
-        .pct_change(fill_method=None) * 100
+    grouped = df.groupby("종목코드", sort=False)
+
+    df["매출 증가율(%)"] = grouped[
+        "매출(억원)"
+    ].transform(
+        lambda x: x.pct_change(fill_method=None) * 100
     )
 
-    return result.reset_index(drop=True)
+    df["영업이익 증가율(%)"] = grouped[
+        "영업이익(억원)"
+    ].transform(
+        lambda x: x.pct_change(fill_method=None) * 100
+    )
+
+    return df
 
 
-# =====================================================
-# 5. 분기 데이터 정규화
-# =====================================================
+# =========================================================
+# 6. 종목별 연간 1행 요약
+# =========================================================
+
+def summarize_annual(df):
+
+    if df.empty:
+        return empty_df()
+
+    records = []
+
+    for code, group in df.groupby("종목코드"):
+
+        group = group.sort_values("연도")
+
+        latest = group.iloc[-1]
+
+        record = {
+            "종목명": latest["종목명"],
+            "종목코드": code,
+            "시장": latest["시장"],
+            "최근 연도": int(latest["연도"]),
+            "최근 매출(억원)": latest["매출(억원)"],
+            "최근 영업이익(억원)": latest["영업이익(억원)"],
+            "최근 매출 증가율(%)": latest["매출 증가율(%)"],
+            "최근 영업이익 증가율(%)": latest["영업이익 증가율(%)"]
+        }
+
+        for _, row in group.tail(5).iterrows():
+
+            year = int(row["연도"])
+
+            record[f"{year} 매출"] = row["매출(억원)"]
+            record[f"{year} 영업이익"] = row["영업이익(억원)"]
+
+        valid = group.dropna(
+            subset=["매출(억원)", "영업이익(억원)"]
+        )
+
+        last3 = valid.tail(3)
+
+        record["3년 연속 매출 증가"] = (
+            len(last3) == 3
+            and last3["매출(억원)"].gt(0).all()
+            and last3["매출(억원)"].is_monotonic_increasing
+            and last3["매출(억원)"].is_unique
+        )
+
+        record["최근 3년 영업이익 흑자"] = (
+            len(last3) == 3
+            and last3["영업이익(억원)"].gt(0).all()
+        )
+
+        if len(last3) == 3:
+            record["3년 누적 매출 증가율(%)"] = safe_growth(
+                last3.iloc[-1]["매출(억원)"],
+                last3.iloc[0]["매출(억원)"]
+            )
+        else:
+            record["3년 누적 매출 증가율(%)"] = np.nan
+
+        records.append(record)
+
+    result = pd.DataFrame(records)
+
+    return result.sort_values(
+        "최근 매출(억원)",
+        ascending=False,
+        na_position="last"
+    ).reset_index(drop=True)
+
+
+# =========================================================
+# 7. 분기 데이터 정규화
+# =========================================================
 
 def normalize_quarterly(df):
 
-    columns = [
-        "종목명",
-        "종목코드",
-        "시장",
-        "연도",
-        "분기",
-        "매출(억원)",
-        "영업이익(억원)",
-        "전년 동기 매출(억원)",
-        "전년 동기 영업이익(억원)",
-        "매출 증가율(%)",
-        "영업이익 증가율(%)",
-        "기간"
-    ]
-
     if df.empty:
-        return empty_with_columns(columns)
+        return empty_df()
 
     df = df.copy()
 
@@ -401,11 +410,11 @@ def normalize_quarterly(df):
         "영업이익(억원)"
     ]
 
-    if not all(c in df.columns for c in required):
-        return empty_with_columns(columns)
+    if any(c not in df.columns for c in required):
+        return empty_df()
 
     if "종목명" not in df.columns:
-        df["종목명"] = df["종목코드"]
+        df["종목명"] = ""
 
     if "시장" not in df.columns:
         df["시장"] = ""
@@ -418,7 +427,6 @@ def normalize_quarterly(df):
         "매출(억원)",
         "영업이익(억원)"
     ]:
-
         df[col] = to_number(df[col])
 
     df = df.dropna(
@@ -430,22 +438,20 @@ def normalize_quarterly(df):
         ]
     )
 
-    df = df[df["종목코드"] != ""].copy()
-
-    if df.empty:
-        return empty_with_columns(columns)
-
     df["연도"] = df["연도"].astype(int)
     df["분기"] = df["분기"].astype(int)
 
-    df = df[df["분기"].between(1, 4)]
+    df = df[
+        df["분기"].between(1, 4)
+        & (df["종목코드"] != "")
+    ]
 
     df = df.sort_values(
         ["종목코드", "연도", "분기"]
     )
 
     df = df.drop_duplicates(
-        ["종목코드", "연도", "분기"],
+        subset=["종목코드", "연도", "분기"],
         keep="last"
     )
 
@@ -469,7 +475,8 @@ def normalize_quarterly(df):
     df = df.merge(
         previous,
         on=["종목코드", "연도", "분기"],
-        how="left"
+        how="left",
+        validate="one_to_one"
     )
 
     df["매출 증가율(%)"] = [
@@ -495,127 +502,37 @@ def normalize_quarterly(df):
         + "분기"
     )
 
-    return ensure_columns(
-        df,
-        columns
-    ).reset_index(drop=True)
+    return df.reset_index(drop=True)
 
 
-# =====================================================
-# 6. 연간 성장 분석
-# =====================================================
+# =========================================================
+# 8. 분기 종목별 최신 데이터
+# =========================================================
 
-def analyze_annual(annual):
+def summarize_quarterly(df):
 
-    if annual.empty:
-        return pd.DataFrame()
+    if df.empty:
+        return empty_df()
 
-    records = []
+    latest = (
+        df.sort_values(["연도", "분기"])
+        .groupby("종목코드", as_index=False)
+        .tail(1)
+        .copy()
+    )
 
-    for code, group in annual.groupby("종목코드"):
-
-        group = group.sort_values("연도")
-
-        # 결산 연도가 연속된 최근 3개 연도인지 확인
-        valid = group.dropna(
-            subset=["매출(억원)", "영업이익(억원)"]
-        )
-
-        if len(valid) < 3:
-            continue
-
-        last = valid.tail(3)
-
-        if (
-            last["연도"].iloc[1] - last["연도"].iloc[0] != 1
-            or last["연도"].iloc[2] - last["연도"].iloc[1] != 1
-        ):
-            continue
-
-        sales = last["매출(억원)"].tolist()
-        profits = last["영업이익(억원)"].tolist()
-
-        if not all(x > 0 for x in sales):
-            continue
-
-        if not (sales[0] < sales[1] < sales[2]):
-            continue
-
-        if not all(x > 0 for x in profits):
-            continue
-
-        recent = last.iloc[-1]
-
-        records.append({
-            "종목명": recent["종목명"],
-            "종목코드": code,
-            "시장": recent["시장"],
-            "재무제표": recent["재무제표"],
-            "최근 연도": int(recent["연도"]),
-            "최근 매출(억원)": sales[-1],
-            "최근 영업이익(억원)": profits[-1],
-            "최근 매출 증가율(%)": safe_growth(
-                sales[-1], sales[-2]
-            ),
-            "3년 누적 매출 증가율(%)": safe_growth(
-                sales[-1], sales[0]
-            )
-        })
-
-    return pd.DataFrame(records)
+    return latest.reset_index(drop=True)
 
 
-# =====================================================
-# 7. 분기 성장 분석
-# =====================================================
+# =========================================================
+# 9. 필터 함수
+# =========================================================
 
-def analyze_quarterly(quarterly):
-
-    if quarterly.empty:
-        return pd.DataFrame()
-
-    records = []
-
-    for code, group in quarterly.groupby("종목코드"):
-
-        group = group.sort_values(
-            ["연도", "분기"]
-        )
-
-        valid = group.dropna(
-            subset=["매출 증가율(%)"]
-        )
-
-        if valid.empty:
-            continue
-
-        recent = valid.iloc[-1]
-
-        if recent["매출 증가율(%)"] <= 0:
-            continue
-
-        if recent["매출(억원)"] <= 0:
-            continue
-
-        records.append({
-            "종목명": recent["종목명"],
-            "종목코드": code,
-            "시장": recent["시장"],
-            "최근 분기": recent["기간"],
-            "매출(억원)": recent["매출(억원)"],
-            "영업이익(억원)": recent["영업이익(억원)"],
-            "매출 증가율(%)": recent["매출 증가율(%)"],
-            "영업이익 증가율(%)": recent["영업이익 증가율(%)"]
-        })
-
-    return pd.DataFrame(records)
-
-
-# =====================================================
-# 8. 공통 필터
-# =====================================================
-
-def apply_filter(df, search_name, selected_market):
+def apply_filter(
+    df,
+    search_name="",
+    market="전체"
+):
 
     if df.empty:
         return df.copy()
@@ -625,9 +542,7 @@ def apply_filter(df, search_name, selected_market):
     if search_name and "종목명" in result.columns:
 
         result = result[
-            result["종목명"]
-            .astype(str)
-            .str.contains(
+            result["종목명"].astype(str).str.contains(
                 search_name,
                 case=False,
                 regex=False,
@@ -635,556 +550,668 @@ def apply_filter(df, search_name, selected_market):
             )
         ]
 
-    if selected_market != "전체" and "시장" in result.columns:
+    if market != "전체" and "시장" in result.columns:
 
         result = result[
-            result["시장"].astype(str) == selected_market
+            result["시장"].astype(str) == market
         ]
 
     return result.reset_index(drop=True)
 
 
-# =====================================================
-# 9. 데이터 읽기 및 분석
-# =====================================================
+# =========================================================
+# 10. 성장 조건 분석
+# =========================================================
 
-st.title("📈 국내 주식 통합 재무 대시보드")
+def analyze_turnaround(annual):
+
+    if annual.empty:
+        return empty_df()
+
+    records = []
+
+    for code, group in annual.groupby("종목코드"):
+
+        group = group.sort_values("연도")
+
+        group = group.dropna(
+            subset=["영업이익(억원)"]
+        )
+
+        if len(group) < 2:
+            continue
+
+        previous = group.iloc[-2]
+        current = group.iloc[-1]
+
+        if (
+            previous["영업이익(억원)"] < 0
+            and current["영업이익(억원)"] > 0
+        ):
+
+            records.append({
+                "종목명": current["종목명"],
+                "종목코드": code,
+                "시장": current["시장"],
+                "전년 영업이익(억원)": previous["영업이익(억원)"],
+                "최근 영업이익(억원)": current["영업이익(억원)"],
+                "최근 연도": current["연도"]
+            })
+
+    return pd.DataFrame(records)
+
+
+def analyze_growth(annual_summary, quarterly_summary):
+
+    if annual_summary.empty:
+        return empty_df()
+
+    result = annual_summary.copy()
+
+    result["고성장 조건"] = (
+        (result["최근 매출 증가율(%)"] > 0)
+        & (result["최근 영업이익 증가율(%)"] > 0)
+    )
+
+    if not quarterly_summary.empty:
+
+        q = quarterly_summary[
+            [
+                "종목코드",
+                "매출 증가율(%)",
+                "영업이익 증가율(%)"
+            ]
+        ].rename(columns={
+            "매출 증가율(%)": "분기 매출 증가율(%)",
+            "영업이익 증가율(%)": "분기 영업이익 증가율(%)"
+        })
+
+        result = result.merge(
+            q,
+            on="종목코드",
+            how="left"
+        )
+
+    return result
+
+
+# =========================================================
+# 11. 화면 데이터 로딩
+# =========================================================
+
+st.title("📈 국내 주식 통합 재무 분석 시스템")
 
 st.caption(
-    "연간 재무정보 · 분기 재무정보 · 성장성 분석 · 종목 비교"
+    "연간 재무 · 분기 재무 · 성장주 발굴 · 턴어라운드 · 종목 상세"
 )
 
-top1, top2 = st.columns(2)
+c1, c2 = st.columns(2)
 
-with top1:
-
+with c1:
     st.link_button(
-        "🚀 백그라운드 검색 실행",
+        "🚀 GitHub Actions 검색 실행",
         ACTIONS_URL,
         use_container_width=True
     )
 
-with top2:
-
+with c2:
     if st.button(
         "🔄 데이터 새로고침",
         use_container_width=True
     ):
-        st.cache_data.clear()
         st.rerun()
 
 
-(
-    raw_annual,
-    raw_quarterly,
-    info,
-    errors,
-    quarterly_errors
-) = load_data()
+raw_annual, raw_quarterly, info, errors, quarterly_errors = load_data()
 
-annual = normalize_annual(raw_annual)
-quarterly = normalize_quarterly(raw_quarterly)
-
-annual_matches = analyze_annual(annual)
-quarterly_matches = analyze_quarterly(quarterly)
-
-
-# =====================================================
-# 10. 사이드바
-# =====================================================
-
-st.sidebar.header("🔎 검색 조건")
-
-search_name = st.sidebar.text_input(
-    "종목명 검색",
-    placeholder="기업명 입력"
+annual = calculate_annual_growth(
+    normalize_annual(raw_annual)
 )
 
-selected_market = st.sidebar.selectbox(
+quarterly = normalize_quarterly(raw_quarterly)
+
+annual_summary = summarize_annual(annual)
+
+quarterly_summary = summarize_quarterly(quarterly)
+
+turnaround = analyze_turnaround(annual)
+
+growth = analyze_growth(
+    annual_summary,
+    quarterly_summary
+)
+
+
+# =========================================================
+# 12. 사이드바
+# =========================================================
+
+st.sidebar.header("🔎 검색 및 필터")
+
+search_name = st.sidebar.text_input(
+    "종목명",
+    placeholder="기업명 검색"
+)
+
+market = st.sidebar.selectbox(
     "시장",
     ["전체", "KOSPI", "KOSDAQ"]
 )
 
+st.sidebar.caption(
+    "모든 분석 화면에 공통 적용됩니다."
+)
 
-# =====================================================
-# 11. 수집 현황
-# =====================================================
 
-with st.expander("📡 데이터 수집 현황"):
+# =========================================================
+# 13. 데이터 수집 현황
+# =========================================================
 
-    c1, c2, c3 = st.columns(3)
+with st.expander("📡 데이터 수집 현황", expanded=False):
 
-    c1.metric(
-        "연간 데이터 종목",
-        f"{safe_unique_count(raw_annual, '종목코드'):,}개"
+    a, b, c, d = st.columns(4)
+
+    a.metric(
+        "연간 종목 수",
+        f"{annual['종목코드'].nunique():,}"
+        if not annual.empty else "0"
     )
 
-    c2.metric(
-        "분기 데이터 종목",
-        f"{safe_unique_count(raw_quarterly, '종목코드'):,}개"
+    b.metric(
+        "연간 원본 행",
+        f"{len(raw_annual):,}"
     )
 
-    c3.metric(
-        "연간 조회 오류",
-        f"{len(errors):,}건"
+    c.metric(
+        "분기 종목 수",
+        f"{quarterly['종목코드'].nunique():,}"
+        if not quarterly.empty else "0"
+    )
+
+    d.metric(
+        "API 오류",
+        f"{len(errors) + len(quarterly_errors):,}"
     )
 
     st.write(
-        "연간 검색 상태:",
+        "최근 수집 상태:",
         info.get("status", "정보 없음")
     )
 
     st.write(
-        "연간 검색 완료:",
+        "수집 완료 시간:",
         format_time(info.get("completed_at"))
     )
 
-    if raw_quarterly.empty:
-        st.warning("분기 CSV가 없거나 데이터가 비어 있습니다.")
 
-    elif quarterly.empty:
-        st.error(
-            "분기 CSV는 존재하지만 필수 컬럼을 확인할 수 없습니다."
-        )
-        st.write("실제 분기 CSV 컬럼:", raw_quarterly.columns.tolist())
-
-
-# =====================================================
-# 12. 통합 KPI
-# =====================================================
-
-annual_codes = set(
-    annual_matches["종목코드"].astype(str)
-) if not annual_matches.empty else set()
-
-quarterly_codes = set(
-    quarterly_matches["종목코드"].astype(str)
-) if not quarterly_matches.empty else set()
-
-both_codes = annual_codes & quarterly_codes
+# =========================================================
+# 14. KPI
+# =========================================================
 
 st.divider()
 
-st.subheader("📊 통합 성장성 현황")
+st.subheader("📊 시장 성장성 현황")
+
+filtered_annual = apply_filter(
+    annual_summary,
+    search_name,
+    market
+)
+
+filtered_quarterly = apply_filter(
+    quarterly_summary,
+    search_name,
+    market
+)
+
+filtered_turnaround = apply_filter(
+    turnaround,
+    search_name,
+    market
+)
+
+filtered_growth = apply_filter(
+    growth,
+    search_name,
+    market
+)
 
 k1, k2, k3, k4 = st.columns(4)
 
-k1.metric("연간 성장 조건 충족", f"{len(annual_codes):,}개")
-k2.metric("분기 성장 조건 충족", f"{len(quarterly_codes):,}개")
-k3.metric("연간·분기 동시 충족", f"{len(both_codes):,}개")
+k1.metric(
+    "연간 분석 종목",
+    f"{len(filtered_annual):,}개"
+)
+
+k2.metric(
+    "분기 분석 종목",
+    f"{len(filtered_quarterly):,}개"
+)
+
+k3.metric(
+    "턴어라운드",
+    f"{len(filtered_turnaround):,}개"
+)
+
 k4.metric(
-    "분기 데이터 수집 종목",
-    f"{safe_unique_count(quarterly, '종목코드'):,}개"
+    "매출·영업이익 동시 성장",
+    f"{int(filtered_growth['고성장 조건'].sum()):,}개"
+    if not filtered_growth.empty else "0개"
 )
 
 
-# =====================================================
-# 13. 탭
-# =====================================================
+# =========================================================
+# 15. 탭 구성
+# =========================================================
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tabs = st.tabs([
     "📅 연간 분석",
     "📆 분기 분석",
-    "🔗 통합 검색",
+    "🚀 성장주 발굴",
+    "🔄 턴어라운드",
     "🏆 TOP 20",
     "🔍 종목 상세",
     "⚙️ 데이터 관리"
 ])
 
 
-# =====================================================
+# =========================================================
 # TAB 1. 연간 분석
-# =====================================================
+# =========================================================
 
-with tab1:
+with tabs[0]:
 
-    st.subheader("📅 연간 재무 실적")
+    st.subheader("📅 종목별 연간 재무 분석")
 
-    if annual.empty:
+    st.caption(
+        "종목별 1행으로 표시합니다. "
+        "연도별 상세 데이터는 아래에서 별도로 확인할 수 있습니다."
+    )
+
+    if filtered_annual.empty:
 
         st.warning("연간 재무 데이터가 없습니다.")
 
     else:
 
-        view = apply_filter(
-            annual,
-            search_name,
-            selected_market
-        )
-
-        if view.empty:
-
-            st.info("검색 결과가 없습니다.")
-
-        else:
-
-            sort_col = st.selectbox(
-                "정렬 기준",
-                [
-                    "매출(억원)",
-                    "영업이익(억원)",
-                    "매출 증가율(%)",
-                    "영업이익 증가율(%)"
-                ],
-                key="annual_sort"
-            )
-
-            view = view.sort_values(
-                sort_col,
-                ascending=False,
-                na_position="last"
-            )
-
-            st.metric("연간 재무 데이터", f"{len(view):,}건")
-
-            st.dataframe(
-                view,
-                use_container_width=True,
-                hide_index=True,
-                height=500
-            )
-
-            st.download_button(
-                "📥 연간 데이터 CSV 다운로드",
-                download_csv(view),
-                "연간_재무정보.csv",
-                "text/csv"
-            )
-
-        st.divider()
-
-        st.subheader("연간 성장 조건 충족 종목")
-
-        matches = apply_filter(
-            annual_matches,
-            search_name,
-            selected_market
-        )
-
-        if matches.empty:
-
-            st.info("현재 조건에 맞는 종목이 없습니다.")
-
-        else:
-
-            matches = matches.sort_values(
-                "3년 누적 매출 증가율(%)",
-                ascending=False
-            )
-
-            st.dataframe(
-                matches,
-                use_container_width=True,
-                hide_index=True
-            )
-
-
-# =====================================================
-# TAB 2. 분기 분석
-# =====================================================
-
-with tab2:
-
-    st.subheader("📆 분기 재무 실적")
-
-    if quarterly.empty:
-
-        st.warning(
-            "분기 재무 데이터가 없거나 정규화할 수 없습니다."
-        )
-
-    else:
-
-        view = apply_filter(
-            quarterly,
-            search_name,
-            selected_market
-        )
-
-        if view.empty:
-
-            st.info("검색 결과가 없습니다.")
-
-        else:
-
-            years = sorted(
-                view["연도"].unique(),
-                reverse=True
-            )
-
-            selected_year = st.selectbox(
-                "사업연도",
-                ["전체"] + [str(y) for y in years],
-                key="quarter_year"
-            )
-
-            if selected_year != "전체":
-
-                view = view[
-                    view["연도"] == int(selected_year)
-                ]
-
-            q1, q2, q3 = st.columns(3)
-
-            q1.metric("분기 데이터", f"{len(view):,}건")
-
-            q2.metric(
-                "매출 증가 기업",
-                f"{(view['매출 증가율(%)'] > 0).sum():,}건"
-            )
-
-            q3.metric(
-                "영업이익 흑자",
-                f"{(view['영업이익(억원)'] > 0).sum():,}건"
-            )
-
-            sort_col = st.selectbox(
-                "정렬 기준",
-                [
-                    "매출 증가율(%)",
-                    "영업이익 증가율(%)",
-                    "매출(억원)",
-                    "영업이익(억원)"
-                ],
-                key="quarter_sort"
-            )
-
-            view = view.sort_values(
-                sort_col,
-                ascending=False,
-                na_position="last"
-            )
-
-            st.dataframe(
-                view,
-                use_container_width=True,
-                hide_index=True,
-                height=500
-            )
-
-            st.download_button(
-                "📥 분기 데이터 CSV 다운로드",
-                download_csv(view),
-                "분기_재무정보.csv",
-                "text/csv"
-            )
-
-
-# =====================================================
-# TAB 3. 통합 검색
-# =====================================================
-
-with tab3:
-
-    st.subheader("🔗 연간·분기 동시 성장 기업")
-
-    if not both_codes:
-
-        st.info(
-            "두 조건을 동시에 충족하는 종목이 없습니다."
-        )
-
-    else:
-
-        both = annual_matches[
-            annual_matches["종목코드"].isin(both_codes)
-        ].copy()
-
-        latest = (
-            quarterly[
-                quarterly["종목코드"].isin(both_codes)
-            ]
-            .sort_values(["연도", "분기"])
-            .groupby("종목코드")
-            .tail(1)
-        )
-
-        merged = both.merge(
-            latest[
-                [
-                    "종목코드",
-                    "기간",
-                    "매출(억원)",
-                    "영업이익(억원)",
-                    "매출 증가율(%)",
-                    "영업이익 증가율(%)"
-                ]
+        sort_column = st.selectbox(
+            "정렬 기준",
+            [
+                "최근 매출(억원)",
+                "최근 영업이익(억원)",
+                "최근 매출 증가율(%)",
+                "최근 영업이익 증가율(%)",
+                "3년 누적 매출 증가율(%)"
             ],
-            on="종목코드",
-            how="inner",
-            suffixes=("_연간", "_분기")
+            key="annual_sort"
         )
 
-        merged = apply_filter(
-            merged,
-            search_name,
-            selected_market
-        )
-
-        merged = merged.sort_values(
-            "3년 누적 매출 증가율(%)",
-            ascending=False
+        view = safe_sort(
+            filtered_annual,
+            sort_column
         )
 
         st.metric(
-            "연간·분기 동시 성장 기업",
-            f"{len(merged):,}개"
+            "조회 종목 수",
+            f"{view['종목코드'].nunique():,}개"
         )
 
         st.dataframe(
-            merged,
+            view,
+            use_container_width=True,
+            hide_index=True,
+            height=550
+        )
+
+        st.download_button(
+            "📥 종목별 연간 요약 다운로드",
+            view.to_csv(
+                index=False,
+                encoding="utf-8-sig"
+            ),
+            "연간_종목별_요약.csv",
+            "text/csv"
+        )
+
+        st.divider()
+
+        st.subheader("연도별 원본 재무 데이터")
+
+        detail = annual[
+            annual["종목코드"].isin(
+                view["종목코드"]
+            )
+        ].copy()
+
+        st.dataframe(
+            detail,
+            use_container_width=True,
+            hide_index=True,
+            height=450
+        )
+
+        st.download_button(
+            "📥 연간 전체 데이터 다운로드",
+            detail.to_csv(
+                index=False,
+                encoding="utf-8-sig"
+            ),
+            "연간_전체_재무정보.csv",
+            "text/csv"
+        )
+
+
+# =========================================================
+# TAB 2. 분기 분석
+# =========================================================
+
+with tabs[1]:
+
+    st.subheader("📆 분기별 재무 분석")
+
+    if filtered_quarterly.empty:
+
+        st.warning(
+            "분기 데이터가 없거나 검색 결과가 없습니다."
+        )
+
+    else:
+
+        years = sorted(
+            filtered_quarterly["연도"].unique(),
+            reverse=True
+        )
+
+        selected_year = st.selectbox(
+            "사업연도",
+            ["전체"] + [str(y) for y in years]
+        )
+
+        view = filtered_quarterly.copy()
+
+        if selected_year != "전체":
+            view = view[
+                view["연도"] == int(selected_year)
+            ]
+
+        q1, q2, q3 = st.columns(3)
+
+        q1.metric(
+            "분기 데이터",
+            f"{len(view):,}건"
+        )
+
+        q2.metric(
+            "매출 증가 기업",
+            f"{(view['매출 증가율(%)'] > 0).sum():,}건"
+        )
+
+        q3.metric(
+            "영업이익 흑자",
+            f"{(view['영업이익(억원)'] > 0).sum():,}건"
+        )
+
+        st.dataframe(
+            view.sort_values(
+                ["연도", "분기"],
+                ascending=False
+            ),
+            use_container_width=True,
+            hide_index=True,
+            height=500
+        )
+
+        st.download_button(
+            "📥 분기 재무 다운로드",
+            view.to_csv(
+                index=False,
+                encoding="utf-8-sig"
+            ),
+            "분기_재무정보.csv",
+            "text/csv"
+        )
+
+
+# =========================================================
+# TAB 3. 성장주 발굴
+# =========================================================
+
+with tabs[2]:
+
+    st.subheader("🚀 성장 기업 발굴")
+
+    st.caption(
+        "최근 3개 관측 연도의 매출이 연속 증가하고 "
+        "3개 연도 모두 영업이익 흑자인 기업을 표시합니다."
+    )
+
+    candidates = filtered_annual[
+        filtered_annual["3년 연속 매출 증가"]
+        & filtered_annual["최근 3년 영업이익 흑자"]
+    ].copy() if not filtered_annual.empty else empty_df()
+
+    if candidates.empty:
+
+        st.info(
+            "현재 조건을 충족하는 기업이 없습니다."
+        )
+
+    else:
+
+        candidates = safe_sort(
+            candidates,
+            "3년 누적 매출 증가율(%)"
+        )
+
+        st.metric(
+            "성장 조건 충족 기업",
+            f"{len(candidates):,}개"
+        )
+
+        st.dataframe(
+            candidates,
             use_container_width=True,
             hide_index=True
         )
 
         st.download_button(
-            "📥 통합 성장 기업 CSV 다운로드",
-            download_csv(merged),
-            "연간_분기_통합성장기업.csv",
+            "📥 성장주 다운로드",
+            candidates.to_csv(
+                index=False,
+                encoding="utf-8-sig"
+            ),
+            "성장주.csv",
+            "text/csv"
+        )
+
+    st.divider()
+
+    st.subheader("매출·영업이익 동시 성장")
+
+    high_growth = filtered_growth[
+        filtered_growth["고성장 조건"]
+    ].copy() if not filtered_growth.empty else empty_df()
+
+    if high_growth.empty:
+
+        st.info("동시 성장 기업이 없습니다.")
+
+    else:
+
+        high_growth = safe_sort(
+            high_growth,
+            "최근 영업이익 증가율(%)"
+        )
+
+        st.dataframe(
+            high_growth,
+            use_container_width=True,
+            hide_index=True
+        )
+
+
+# =========================================================
+# TAB 4. 턴어라운드
+# =========================================================
+
+with tabs[3]:
+
+    st.subheader("🔄 흑자 전환 기업")
+
+    st.caption(
+        "가장 최근 관측 연도 영업이익이 전년도 적자에서 "
+        "흑자로 전환된 기업입니다."
+    )
+
+    if filtered_turnaround.empty:
+
+        st.info("흑자 전환 기업이 없습니다.")
+
+    else:
+
+        st.dataframe(
+            filtered_turnaround,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.download_button(
+            "📥 턴어라운드 다운로드",
+            filtered_turnaround.to_csv(
+                index=False,
+                encoding="utf-8-sig"
+            ),
+            "턴어라운드.csv",
             "text/csv"
         )
 
 
-# =====================================================
-# TAB 4. TOP 20
-# =====================================================
+# =========================================================
+# TAB 5. TOP 20
+# =========================================================
 
-with tab4:
+with tabs[4]:
 
     st.subheader("🏆 성장률 TOP 20")
 
-    mode = st.radio(
+    mode = st.selectbox(
         "분석 기준",
         [
             "연간 매출 증가율",
-            "연간 누적 매출 증가율",
+            "3년 누적 매출 증가율",
+            "연간 영업이익 증가율",
             "분기 매출 증가율",
             "분기 영업이익 증가율"
-        ],
-        horizontal=True,
-        key="top_mode"
+        ]
     )
+
+    source = empty_df()
+    column = None
 
     if mode == "연간 매출 증가율":
 
-        top_source = annual_matches.copy()
-        top_column = "최근 매출 증가율(%)"
+        source = filtered_annual.copy()
+        column = "최근 매출 증가율(%)"
 
-    elif mode == "연간 누적 매출 증가율":
+    elif mode == "3년 누적 매출 증가율":
 
-        top_source = annual_matches.copy()
-        top_column = "3년 누적 매출 증가율(%)"
+        source = filtered_annual.copy()
+        column = "3년 누적 매출 증가율(%)"
+
+    elif mode == "연간 영업이익 증가율":
+
+        source = filtered_annual.copy()
+        column = "최근 영업이익 증가율(%)"
 
     elif mode == "분기 매출 증가율":
 
-        top_source = quarterly_matches.copy()
-        top_column = "매출 증가율(%)"
+        source = filtered_quarterly.copy()
+        column = "매출 증가율(%)"
 
-    else:
+    elif mode == "분기 영업이익 증가율":
 
-        top_source = quarterly.copy()
-        top_column = "영업이익 증가율(%)"
+        source = filtered_quarterly.copy()
+        column = "영업이익 증가율(%)"
 
-    top_source = apply_filter(
-        top_source,
-        search_name,
-        selected_market
-    )
+    if not source.empty and column in source.columns:
 
-    if (
-        top_source.empty
-        or top_column not in top_source.columns
-    ):
-
-        st.info("해당 기준에 사용할 데이터가 없습니다.")
-
-    else:
-
-        top_source = top_source.copy()
-
-        top_source[top_column] = to_number(
-            top_source[top_column]
-        )
-
-        top_source = top_source.dropna(
-            subset=[top_column]
-        )
-
-        top_source = top_source.sort_values(
-            top_column,
-            ascending=False
+        source = safe_sort(source, column).dropna(
+            subset=[column]
         ).head(20)
 
-        if not top_source.empty:
+        if not source.empty:
 
-            chart = top_source[
-                ["종목명", top_column]
+            chart = source[
+                ["종목명", column]
             ].copy()
 
             chart = chart.set_index("종목명")
 
-            chart = chart.sort_values(
-                top_column,
-                ascending=True
-            )
-
             st.bar_chart(
-                chart,
+                chart.sort_values(
+                    column,
+                    ascending=True
+                ),
                 horizontal=True
             )
 
             st.dataframe(
-                top_source,
+                source,
                 use_container_width=True,
                 hide_index=True
             )
 
+            st.download_button(
+                "📥 TOP 20 다운로드",
+                source.to_csv(
+                    index=False,
+                    encoding="utf-8-sig"
+                ),
+                "성장률_TOP20.csv",
+                "text/csv"
+            )
 
-# =====================================================
-# TAB 5. 종목 상세
-# =====================================================
+    else:
 
-with tab5:
+        st.info("해당 기준의 데이터가 없습니다.")
 
-    st.subheader("🔍 기업별 재무 추세 분석")
+
+# =========================================================
+# TAB 6. 종목 상세
+# =========================================================
+
+with tabs[5]:
+
+    st.subheader("🔍 종목별 재무 상세 분석")
 
     names = {}
 
     for source in [annual, quarterly]:
 
-        if (
-            not source.empty
-            and "종목코드" in source.columns
-            and "종목명" in source.columns
-        ):
+        if not source.empty:
 
             for _, row in source.iterrows():
 
-                code = row["종목코드"]
-
-                if code:
-                    names[code] = row["종목명"]
+                names[row["종목코드"]] = row["종목명"]
 
     if not names:
 
-        st.info("상세 분석할 데이터가 없습니다.")
+        st.info("상세 분석 데이터가 없습니다.")
 
     else:
 
-        options = sorted(
+        codes = sorted(
             names.keys(),
-            key=lambda x: str(names[x])
+            key=lambda x: names[x]
         )
 
         selected_code = st.selectbox(
             "종목 선택",
-            options,
-            format_func=lambda x: f"{names[x]} ({x})"
+            codes,
+            format_func=lambda x: (
+                f"{names[x]} ({x})"
+            )
         )
-
-        st.markdown(f"### {names[selected_code]}")
-
-        st.caption(f"종목코드: {selected_code}")
 
         company_annual = annual[
             annual["종목코드"] == selected_code
@@ -1194,19 +1221,29 @@ with tab5:
             quarterly["종목코드"] == selected_code
         ].sort_values(["연도", "분기"])
 
+        st.markdown(
+            f"### {names[selected_code]}"
+        )
+
+        st.caption(
+            f"종목코드: {selected_code}"
+        )
+
         if not company_annual.empty:
 
             st.markdown("#### 📅 연간 매출 및 영업이익")
 
-            annual_chart = company_annual[
+            chart = company_annual[
                 [
                     "연도",
                     "매출(억원)",
                     "영업이익(억원)"
                 ]
-            ].set_index("연도")
+            ].copy()
 
-            st.line_chart(annual_chart)
+            chart = chart.set_index("연도")
+
+            st.line_chart(chart)
 
             st.dataframe(
                 company_annual,
@@ -1226,7 +1263,7 @@ with tab5:
                 + company_quarterly["분기"].astype(str)
             )
 
-            quarter_chart = company_quarterly[
+            chart = company_quarterly[
                 [
                     "분기명",
                     "매출(억원)",
@@ -1234,7 +1271,7 @@ with tab5:
                 ]
             ].set_index("분기명")
 
-            st.line_chart(quarter_chart)
+            st.line_chart(chart)
 
             st.dataframe(
                 company_quarterly,
@@ -1244,31 +1281,39 @@ with tab5:
 
         if company_annual.empty and company_quarterly.empty:
 
-            st.info("해당 종목의 재무정보가 없습니다.")
+            st.info("해당 종목의 재무 데이터가 없습니다.")
 
 
-# =====================================================
-# TAB 6. 데이터 관리
-# =====================================================
+# =========================================================
+# TAB 7. 데이터 관리
+# =========================================================
 
-with tab6:
+with tabs[6]:
 
-    st.subheader("⚙️ 데이터 수집 및 검증")
+    st.subheader("⚙️ 데이터 관리 및 검증")
 
-    d1, d2, d3 = st.columns(3)
+    d1, d2, d3, d4 = st.columns(4)
 
-    d1.metric("연간 데이터 행", f"{len(annual):,}")
-    d2.metric("분기 데이터 행", f"{len(quarterly):,}")
-    d3.metric("연간 API 오류", f"{len(errors):,}")
+    d1.metric("연간 원본 행", f"{len(raw_annual):,}")
+
+    d2.metric("연간 정규화 행", f"{len(annual):,}")
+
+    d3.metric("분기 데이터 행", f"{len(quarterly):,}")
+
+    d4.metric(
+        "연간 중복 종목 수",
+        f"{annual['종목코드'].duplicated().sum():,}"
+        if not annual.empty else "0"
+    )
 
     st.divider()
 
-    st.markdown("#### 📋 연간 검색 실행 정보")
+    st.markdown("#### 📋 실행 정보")
 
     if info:
         st.json(info)
     else:
-        st.warning("연간 실행 정보가 없습니다.")
+        st.info("실행 정보가 없습니다.")
 
     st.markdown("#### 📋 연간 API 오류")
 
@@ -1282,7 +1327,7 @@ with tab6:
 
     else:
 
-        st.success("연간 조회 오류가 없습니다.")
+        st.success("연간 API 오류가 없습니다.")
 
     st.markdown("#### 📋 분기 API 오류")
 
@@ -1296,11 +1341,11 @@ with tab6:
 
     else:
 
-        st.info("분기 오류가 없습니다.")
+        st.info("분기 오류 데이터가 없습니다.")
 
     st.divider()
 
-    st.markdown("#### 📁 데이터 파일 상태")
+    st.markdown("#### 📁 파일 상태")
 
     for path in [
         ANNUAL_FILE,
@@ -1319,47 +1364,27 @@ with tab6:
 
         else:
 
-            st.write(f"⚪ {path.name} - 미생성")
-
-    st.divider()
-
-    st.markdown("#### 🔎 CSV 컬럼 검증")
-
-    for title, raw in [
-        ("연간 CSV", raw_annual),
-        ("분기 CSV", raw_quarterly)
-    ]:
-
-        with st.expander(title):
-
-            if raw.empty:
-                st.warning("데이터가 없습니다.")
-            else:
-                st.write("행 수:", len(raw))
-                st.write("컬럼:", raw.columns.tolist())
-                st.dataframe(raw.head(5))
+            st.write(
+                f"⚪ {path.name} - 미생성"
+            )
 
 
-# =====================================================
-# 14. 하단 안내
-# =====================================================
+# =========================================================
+# 16. 하단 안내
+# =========================================================
 
 st.divider()
 
 st.caption(
-    "데이터 출처: 금융위원회 기업재무정보 및 KRX 상장종목정보"
+    "데이터 출처: 기존 수집 프로그램에서 생성한 CSV 파일"
 )
 
 st.caption(
-    "연간 조건: 최근 3개 연속 연도 매출 증가 및 영업이익 흑자"
+    "연간 성장 조건: 최근 3개 관측 연도 매출 증가 및 영업이익 흑자"
 )
 
 st.caption(
-    "분기 조건: 최신 분기 전년 동기 대비 매출 증가"
-)
-
-st.caption(
-    "전년 동기 데이터가 없으면 성장률은 계산하지 않습니다."
+    "분기 성장률: 전년 동기 대비(YoY)"
 )
 
 st.caption(
