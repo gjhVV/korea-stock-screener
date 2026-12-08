@@ -55,12 +55,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
+    defaults:
+      run:
+        shell: bash
+
     steps:
+      # 1. 저장소 체크아웃
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # 2. Python 설치
       - name: Python 설치
         uses: actions/setup-python@v5
         with:
@@ -68,21 +74,58 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      # 3. 패키지 설치
       - name: 패키지 설치
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install -r requirements.txt
 
-      - name: 문법 검사
+      # 4. 문법 검사
+      - name: Python 문법 검사
         run: |
           python -m py_compile worker.py
           python -m py_compile app.py
 
-      - name: 인증키 검증
+      # 5. 실행 옵션 검증
+      - name: 실행 옵션 검증
+        env:
+          MODE: ${{ inputs.mode }}
+          MARKET: ${{ inputs.market }}
+          END_YEAR: ${{ inputs.end_year }}
+          QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
+        run: |
+          [[ "$END_YEAR" =~ ^[0-9]{4}$ ]] || {
+            echo "::error::연간 종료 연도 오류"
+            exit 1
+          }
+
+          [[ "$MARKET" =~ ^(ALL|KOSPI|KOSDAQ|KONEX)$ ]] || {
+            echo "::error::시장 설정 오류"
+            exit 1
+          }
+
+          if [[ "$MODE" == "all" || "$MODE" == "quarterly" ]]; then
+            [[ "$QUARTERLY_YEARS" =~ ^[0-9]{4},[0-9]{4}$ ]] || {
+              echo "::error::분기 연도 형식 오류"
+              exit 1
+            }
+
+            OLD_YEAR="${QUARTERLY_YEARS%,*}"
+            NEW_YEAR="${QUARTERLY_YEARS#*,}"
+
+            (( OLD_YEAR < NEW_YEAR )) || {
+              echo "::error::분기 연도 순서 오류"
+              exit 1
+            }
+          fi
+
+      # 6. API 키 확인
+      - name: API 인증키 확인
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          MODE: ${{ inputs.mode }}
         run: |
           test -n "$FIN_API_KEY" || {
             echo "::error::FIN_API_KEY 누락"
@@ -94,11 +137,36 @@ jobs:
             exit 1
           }
 
-      - name: 기존 결과 및 체크포인트 유지
+          if [[ "$MODE" == "all" || "$MODE" == "quarterly" ]]; then
+            test -n "$DART_API_KEY" || {
+              echo "::error::DART_API_KEY 누락"
+              exit 1
+            }
+          fi
+
+      # 7. 결과 디렉터리
+      - name: 결과 디렉터리 준비
         run: |
+          mkdir -p results
           mkdir -p results/checkpoints
 
-      - name: 연간 검색
+      # 8. 기존 체크포인트 확인
+      - name: 체크포인트 확인
+        env:
+          RESUME: ${{ inputs.resume }}
+        run: |
+          if [[ "$RESUME" == "true" ]]; then
+            echo "기존 체크포인트 사용 설정"
+
+            if [ -d results/checkpoints ]; then
+              find results/checkpoints -type f -print
+            fi
+          else
+            echo "새로운 검색 실행"
+          fi
+
+      # 9. 연간 검색
+      - name: 연간 재무 검색
         if: inputs.mode == 'all' || inputs.mode == 'annual'
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
@@ -109,7 +177,7 @@ jobs:
         run: |
           ARGS=()
 
-          if [ "$RESUME" = "true" ]; then
+          if [[ "$RESUME" == "true" ]]; then
             ARGS+=(--resume)
           fi
 
@@ -118,7 +186,8 @@ jobs:
             --market "$MARKET" \
             "${ARGS[@]}"
 
-      - name: 분기 검색
+      # 10. 분기 검색
+      - name: 분기 재무 검색
         if: inputs.mode == 'all' || inputs.mode == 'quarterly'
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
@@ -128,14 +197,9 @@ jobs:
           QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
           RESUME: ${{ inputs.resume }}
         run: |
-          if [ -z "$DART_API_KEY" ]; then
-            echo "::warning::DART_API_KEY 누락"
-            exit 1
-          fi
-
           ARGS=()
 
-          if [ "$RESUME" = "true" ]; then
+          if [[ "$RESUME" == "true" ]]; then
             ARGS+=(--resume)
           fi
 
@@ -145,15 +209,18 @@ jobs:
             --quarterly-years "$QUARTERLY_YEARS" \
             "${ARGS[@]}"
 
+      # 11. 통합 결과 생성
       - name: 통합 결과 생성
         if: success()
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
           python worker.py --build-only
 
-      - name: 결과 검증
+      # 12. 결과 데이터 검증
+      - name: 결과 데이터 검증
         if: always()
         run: |
           python - <<'PY'
@@ -174,13 +241,22 @@ jobs:
 
               df = pd.read_csv(path)
 
-              print(
-                  f"{filename}: "
-                  f"{len(df):,}행, "
-                  f"{len(df.columns)}개 컬럼"
-              )
+              print(f"\n파일: {filename}")
+              print(f"행 수: {len(df):,}")
+              print(f"컬럼 수: {len(df.columns)}")
+              print(f"컬럼: {df.columns.tolist()}")
+
+              if df.empty:
+                  print("WARNING: 데이터가 비어 있습니다.")
+
+              if "종목코드" in df.columns:
+                  print(
+                      "종목 수:",
+                      df["종목코드"].nunique()
+                  )
           PY
 
+      # 13. 결과 아티팩트
       - name: 실행 결과 아티팩트
         if: always()
         uses: actions/upload-artifact@v4
@@ -190,6 +266,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+      # 14. Git 저장
       - name: Git 결과 저장
         if: success()
         run: |
