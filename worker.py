@@ -5,8 +5,14 @@ def normalize_market(value):
     if value is None or pd.isna(value):
         return "UNKNOWN"
 
-    raw = str(value).strip()
-    upper = raw.upper()
+    raw = str(value).strip().upper()
+
+    # 공백 및 구분 문자 통일
+    normalized = re.sub(
+        r"[\s_-]+",
+        "",
+        raw
+    )
 
     market_map = {
         "KOSPI": "KOSPI",
@@ -25,7 +31,10 @@ def normalize_market(value):
         "코넥스시장": "KONEX",
     }
 
-    return market_map.get(upper, "UNKNOWN")
+    return market_map.get(
+        normalized,
+        "UNKNOWN"
+    )
 
 
 def get_krx_stocks():
@@ -35,9 +44,10 @@ def get_krx_stocks():
     - 법인등록번호 누락 허용
     - 종목코드 6자리 통일
     - KOSPI/KOSDAQ/KONEX 구분
-    - 중복 종목 제거 및 기록
+    - UNKNOWN 종목 보존
+    - 중복 종목 기록
     - 최근 영업일 탐색
-    - 데이터 품질 검증
+    - 수집 데이터 품질 검증
     """
 
     from datetime import date, timedelta
@@ -54,6 +64,7 @@ def get_krx_stocks():
         "mrktCtg",
     ]
 
+    # 최근 영업일 탐색
     for offset in range(15):
 
         bas_dt = (
@@ -82,7 +93,8 @@ def get_krx_stocks():
                 )
                 continue
 
-            candidate_df["srtnCd"] = (
+            # 종목코드 정규화
+            codes = (
                 candidate_df["srtnCd"]
                 .fillna("")
                 .astype(str)
@@ -90,7 +102,7 @@ def get_krx_stocks():
                 .str.replace(r"\.0$", "", regex=True)
             )
 
-            valid_codes = candidate_df["srtnCd"].str.fullmatch(
+            valid_codes = codes.str.fullmatch(
                 r"\d{1,6}",
                 na=False
             )
@@ -100,7 +112,7 @@ def get_krx_stocks():
             ].copy()
 
             candidate_df["srtnCd"] = (
-                candidate_df["srtnCd"].str.zfill(6)
+                codes[valid_codes].str.zfill(6)
             )
 
             if candidate_df.empty:
@@ -170,14 +182,14 @@ def get_krx_stocks():
             .str.strip()
         )
 
-    # 종목코드
+    # 종목코드 정규화
     df["srtnCd"] = (
         df["srtnCd"]
         .str.replace(r"\.0$", "", regex=True)
         .str.zfill(6)
     )
 
-    # 종목코드 유효성
+    # 종목코드 검증
     df = df[
         df["srtnCd"].str.fullmatch(
             r"\d{6}",
@@ -185,7 +197,7 @@ def get_krx_stocks():
         )
     ].copy()
 
-    # 종목명
+    # 종목명 정규화
     df["itmsNm"] = (
         df["itmsNm"]
         .str.replace(r"\s+", " ", regex=True)
@@ -201,7 +213,7 @@ def get_krx_stocks():
             "유효한 KRX 종목이 없습니다."
         )
 
-    # 법인등록번호
+    # 법인등록번호 정규화
     df["crno"] = (
         df["crno"]
         .str.replace(r"\.0$", "", regex=True)
@@ -215,15 +227,14 @@ def get_krx_stocks():
         )
     )
 
-    # 원본 시장 구분 보존
+    # 원본 시장 정보 보존
     df["market_raw"] = df["mrktCtg"]
 
-    # 시장 정규화
     df["mrktCtg"] = (
         df["market_raw"].apply(normalize_market)
     )
 
-    # 중복 종목 기록
+    # 중복 레코드 기록
     duplicate_mask = df.duplicated(
         subset=["srtnCd"],
         keep=False
@@ -234,11 +245,6 @@ def get_krx_stocks():
     ].copy()
 
     if not duplicate_df.empty:
-
-        log(
-            f"KRX 중복 종목 레코드: "
-            f"{len(duplicate_df):,}건"
-        )
 
         duplicate_path = (
             Path("results") / "krx_duplicates.csv"
@@ -255,7 +261,12 @@ def get_krx_stocks():
             encoding="utf-8-sig"
         )
 
-    # 신뢰도 우선순위
+        log(
+            f"KRX 중복 레코드: "
+            f"{len(duplicate_df):,}건"
+        )
+
+    # 대표 레코드 우선순위
     market_priority = {
         "KOSPI": 1,
         "KOSDAQ": 2,
@@ -273,7 +284,7 @@ def get_krx_stocks():
         ~df["crno_valid"]
     ).astype(int)
 
-    # 중복 제거
+    # 유효한 식별정보와 시장정보 우선
     df = (
         df.sort_values(
             [
@@ -299,17 +310,25 @@ def get_krx_stocks():
     df["krx_bas_dt"] = selected_date
 
     # 최종 데이터 검증
+    if df.empty:
+        raise RuntimeError(
+            "최종 KRX 종목 데이터가 비어 있습니다."
+        )
+
     if df["srtnCd"].duplicated().any():
         raise RuntimeError(
             "KRX 종목코드 중복이 남아 있습니다."
         )
 
-    if df["srtnCd"].isna().any():
+    if not df["srtnCd"].str.fullmatch(
+        r"\d{6}",
+        na=False
+    ).all():
         raise RuntimeError(
-            "종목코드 누락이 발견되었습니다."
+            "잘못된 종목코드가 발견되었습니다."
         )
 
-    # 시장별 집계
+    # 시장별 통계
     market_counts = (
         df["mrktCtg"]
         .value_counts()
@@ -348,6 +367,27 @@ def get_krx_stocks():
     log(
         "최종 시장별 종목 수: "
         + str(market_counts)
+    )
+
+    # 종목 목록 저장
+    stock_path = (
+        Path("results") / "krx_stocks.csv"
+    )
+
+    stock_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    df.to_csv(
+        stock_path,
+        index=False,
+        encoding="utf-8-sig"
+    )
+
+    log(
+        f"KRX 종목 목록 저장 완료: "
+        f"{stock_path}"
     )
 
     return df
