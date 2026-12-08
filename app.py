@@ -9,9 +9,6 @@ import logging
 import zipfile
 import xml.etree.ElementTree as ET
 
-from dotenv import load_dotenv
-
-load_dotenv()
 from io import BytesIO
 from pathlib import Path
 from datetime import date, timedelta
@@ -19,6 +16,11 @@ from urllib.parse import unquote
 
 import requests
 import pandas as pd
+
+from dotenv import load_dotenv
+
+# .env 환경변수 불러오기
+load_dotenv()
 
 
 # ============================================================
