@@ -1,234 +1,220 @@
 name: Korea Stock Screener
 
 on:
-workflow_dispatch:
-inputs:
-mode:
-description: "검색 방식"
-required: true
-type: choice
-options:
-- all
-- annual
-- quarterly
-default: all
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "검색 방식"
+        required: true
+        type: choice
+        options:
+          - all
+          - annual
+          - quarterly
+        default: all
 
-  market:
-    description: "검색 시장"
-    required: true
-    type: choice
-    options:
-      - ALL
-      - KOSPI
-      - KOSDAQ
-    default: ALL
+      market:
+        description: "검색 시장"
+        required: true
+        type: choice
+        options:
+          - ALL
+          - KOSPI
+          - KOSDAQ
+        default: ALL
 
-  end_year:
-    description: "연간 검색 종료 연도"
-    required: true
-    type: string
-    default: "2025"
+      end_year:
+        description: "연간 검색 종료 연도"
+        required: true
+        type: string
+        default: "2025"
 
-  quarterly_years:
-    description: "분기 비교 연도"
-    required: true
-    type: string
-    default: "2024,2025"
+      quarterly_years:
+        description: "분기 비교 연도"
+        required: true
+        type: string
+        default: "2024,2025"
 
-  resume:
-    description: "기존 체크포인트 사용"
-    required: true
-    type: boolean
-    default: true
+      resume:
+        description: "기존 체크포인트 사용"
+        required: true
+        type: boolean
+        default: true
 
 jobs:
-screening:
-runs-on: ubuntu-latest
-timeout-minutes: 360
+  screening:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
 
-permissions:
-  contents: write
+    permissions:
+      contents: write
 
-concurrency:
-  group: korea-stock-screener
-  cancel-in-progress: false
+    concurrency:
+      group: korea-stock-screener
+      cancel-in-progress: false
 
-defaults:
-  run:
-    shell: bash
+    defaults:
+      run:
+        shell: bash
 
-steps:
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-  # 1. 저장소 체크아웃
-  - name: 저장소 체크아웃
-    uses: actions/checkout@v4
-    with:
-      fetch-depth: 0
+      - name: Python 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
 
-  # 2. Python 설치
-  - name: Python 설치
-    uses: actions/setup-python@v5
-    with:
-      python-version: "3.11"
-      cache: pip
-      cache-dependency-path: requirements.txt
+      - name: 패키지 설치
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
 
-  # 3. 패키지 설치
-  - name: 패키지 설치
-    run: |
-      python -m pip install --upgrade pip
-      python -m pip install -r requirements.txt
+      - name: 프로젝트 파일 확인
+        run: |
+          if [ ! -f worker.py ]; then
+            echo "::error::worker.py 파일이 없습니다."
+            exit 1
+          fi
 
-  # 4. Python 파일 확인
-  - name: 프로젝트 파일 확인
-    run: |
-      if [ ! -f worker.py ]; then
-        echo "::error::worker.py 파일이 없습니다."
-        exit 1
-      fi
+          python -m py_compile worker.py
+          echo "Python 문법 검사 완료"
 
-      python -m py_compile worker.py
+      - name: API 인증키 확인
+        id: api_check
+        env:
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: |
+          if [ -z "$FIN_API_KEY" ]; then
+            echo "::error::FIN_API_KEY가 없습니다."
+            exit 1
+          fi
 
-      echo "Python 파일 확인 완료"
+          if [ -z "$KRX_API_KEY" ]; then
+            echo "::error::KRX_API_KEY가 없습니다."
+            exit 1
+          fi
 
-  # 5. API 인증키 확인
-  - name: API 인증키 확인
-    id: api_check
-    env:
-      FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-      KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-      DART_API_KEY: ${{ secrets.DART_API_KEY }}
-      MODE: ${{ inputs.mode }}
-    run: |
-      if [ -z "$FIN_API_KEY" ]; then
-        echo "::error::FIN_API_KEY가 없습니다."
-        exit 1
-      fi
+          if [ -n "$DART_API_KEY" ]; then
+            echo "dart_available=true" >> "$GITHUB_OUTPUT"
+            echo "DART API 키가 설정되어 있습니다."
+          else
+            echo "dart_available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DART API 키가 없습니다. 분기 검색은 건너뜁니다."
+          fi
 
-      if [ -z "$KRX_API_KEY" ]; then
-        echo "::error::KRX_API_KEY가 없습니다."
-        exit 1
-      fi
+      - name: 실행 옵션 검증
+        env:
+          END_YEAR: ${{ inputs.end_year }}
+          QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
+        run: |
+          if [[ ! "$END_YEAR" =~ ^[0-9]{4}$ ]]; then
+            echo "::error::종료 연도 형식이 잘못되었습니다."
+            exit 1
+          fi
 
-      if [ -n "$DART_API_KEY" ]; then
-        echo "dart_available=true" >> "$GITHUB_OUTPUT"
-        echo "DART API 키 확인 완료"
-      else
-        echo "dart_available=false" >> "$GITHUB_OUTPUT"
-        echo "::notice::DART API 키가 없습니다. 분기 검색은 건너뜁니다."
-      fi
+          if [[ ! "$QUARTERLY_YEARS" =~ ^[0-9]{4},[0-9]{4}$ ]]; then
+            echo "::error::분기 연도는 2024,2025 형식이어야 합니다."
+            exit 1
+          fi
 
-      if [ "$MODE" = "quarterly" ] && [ -z "$DART_API_KEY" ]; then
-        echo "::error::분기 검색에는 DART API 키가 필요합니다."
-        exit 1
-      fi
+          OLD_YEAR="${QUARTERLY_YEARS%,*}"
+          NEW_YEAR="${QUARTERLY_YEARS#*,}"
 
-  # 6. 실행 옵션 검증
-  - name: 실행 옵션 검증
-    env:
-      END_YEAR: ${{ inputs.end_year }}
-      QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
-      MODE: ${{ inputs.mode }}
-    run: |
-      if [[ ! "$END_YEAR" =~ ^[0-9]{4}$ ]]; then
-        echo "::error::연도 입력이 잘못되었습니다."
-        exit 1
-      fi
+          if (( OLD_YEAR >= NEW_YEAR )); then
+            echo "::error::과거 연도부터 입력해야 합니다."
+            exit 1
+          fi
 
-      if [[ "$MODE" = "quarterly" || "$MODE" = "all" ]]; then
-        if [[ ! "$QUARTERLY_YEARS" =~ ^[0-9]{4},[0-9]{4}$ ]]; then
-          echo "::error::분기 연도 형식은 2024,2025입니다."
-          exit 1
-        fi
+      - name: 연간 검색
+        if: inputs.mode == 'annual' || inputs.mode == 'all'
+        env:
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          END_YEAR: ${{ inputs.end_year }}
+          MARKET: ${{ inputs.market }}
+          RESUME: ${{ inputs.resume }}
+        run: |
+          ARGS=()
 
-        OLD_YEAR="${QUARTERLY_YEARS%,*}"
-        NEW_YEAR="${QUARTERLY_YEARS#*,}"
+          if [ "$RESUME" = "true" ]; then
+            ARGS+=(--resume)
+          fi
 
-        if (( OLD_YEAR >= NEW_YEAR )); then
-          echo "::error::과거 연도부터 입력해야 합니다."
-          exit 1
-        fi
-      fi
+          python worker.py \
+            --end-year "$END_YEAR" \
+            --market "$MARKET" \
+            "${ARGS[@]}"
 
-      echo "입력값 검증 완료"
+      - name: 분기 검색
+        if: (inputs.mode == 'quarterly' || inputs.mode == 'all') && steps.api_check.outputs.dart_available == 'true'
+        env:
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          MARKET: ${{ inputs.market }}
+          QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
+          RESUME: ${{ inputs.resume }}
+        run: |
+          ARGS=()
 
-  # 7. 연간 검색
-  - name: 연간 검색
-    if: inputs.mode == 'annual' || inputs.mode == 'all'
-    env:
-      FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-      KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-      END_YEAR: ${{ inputs.end_year }}
-      MARKET: ${{ inputs.market }}
-      RESUME: ${{ inputs.resume }}
-    run: |
-      ARGS=()
+          if [ "$RESUME" = "true" ]; then
+            ARGS+=(--resume)
+          fi
 
-      if [ "$RESUME" = "true" ]; then
-        ARGS+=(--resume)
-      fi
+          python worker.py \
+            --quarterly \
+            --market "$MARKET" \
+            --quarterly-years "$QUARTERLY_YEARS" \
+            "${ARGS[@]}"
 
-      python worker.py \
-        --end-year "$END_YEAR" \
-        --market "$MARKET" \
-        "${ARGS[@]}"
+      - name: DART 분기 검색 건너뛰기
+        if: (inputs.mode == 'all' || inputs.mode == 'quarterly') && steps.api_check.outputs.dart_available != 'true'
+        run: |
+          echo "::notice::DART API 승인이 완료되지 않아 분기 검색을 건너뜁니다."
+          echo "연간 검색 결과는 유지됩니다."
 
-  # 8. DART 분기 검색
-  - name: 분기 검색
-    if: (inputs.mode == 'quarterly' || inputs.mode == 'all') && steps.api_check.outputs.dart_available == 'true'
-    env:
-      FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-      KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-      DART_API_KEY: ${{ secrets.DART_API_KEY }}
-      MARKET: ${{ inputs.market }}
-      QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
-    run: |
-      python worker.py \
-        --quarterly \
-        --market "$MARKET" \
-        --quarterly-years "$QUARTERLY_YEARS"
+      - name: 통합 결과 생성
+        if: success()
+        run: |
+          python worker.py --build-only
 
-  # 9. DART 건너뛰기 안내
-  - name: 분기 검색 건너뛰기
-    if: (inputs.mode == 'all' || inputs.mode == 'quarterly') && steps.api_check.outputs.dart_available != 'true'
-    run: |
-      echo "::notice::DART API 승인이 완료되지 않아 분기 검색을 건너뛰었습니다."
-      echo "연간 검색 결과는 계속 저장합니다."
+      - name: 결과 파일 확인
+        if: always()
+        run: |
+          if [ -d results ]; then
+            find results -maxdepth 3 -type f -print
+          else
+            echo "::warning::results 디렉터리가 없습니다."
+          fi
 
-  # 10. 통합 결과 확인
-  - name: 결과 파일 확인
-    if: success()
-    run: |
-      if [ -d results ]; then
-        echo "검색 결과:"
-        find results -maxdepth 2 -type f -print
-      else
-        echo "::warning::results 디렉터리가 없습니다."
-      fi
+      - name: 결과 아티팩트 저장
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-screening-results-${{ github.run_number }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
 
-  # 11. 결과물 아티팩트 저장
-  - name: 검색 결과 아티팩트 저장
-    if: always()
-    uses: actions/upload-artifact@v4
-    with:
-      name: stock-screening-results-${{ github.run_number }}
-      path: results/
-      if-no-files-found: warn
-      retention-days: 30
+      - name: GitHub 저장소에 결과 반영
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-  # 12. GitHub 저장소에 결과 반영
-  - name: GitHub 저장소에 결과 반영
-    if: success()
-    run: |
-      git config user.name "github-actions[bot]"
-      git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add results/
 
-      git add results/
-
-      if ! git diff --cached --quiet; then
-        git commit -m "Update stock screening results"
-        git push origin "HEAD:${GITHUB_REF_NAME}"
-        echo "결과 저장 완료"
-      else
-        echo "저장할 변경 사항이 없습니다."
-      fi
+          if ! git diff --cached --quiet; then
+            git commit -m "Update stock screening results"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          else
+            echo "저장할 변경 사항이 없습니다."
+          fi
