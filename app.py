@@ -9,6 +9,9 @@ import logging
 import zipfile
 import xml.etree.ElementTree as ET
 
+from dotenv import load_dotenv
+
+load_dotenv()
 from io import BytesIO
 from pathlib import Path
 from datetime import date, timedelta
