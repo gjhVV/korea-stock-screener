@@ -3,282 +3,55 @@ name: Korea Stock Screener
 
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "검색 방식"
-        required: true
-        type: choice
-        options:
-          - all
-          - annual
-          - quarterly
-        default: all
 
-      market:
-        description: "검색 시장"
-        required: true
-        type: choice
-        options:
-          - ALL
-          - KOSPI
-          - KOSDAQ
-          - KONEX
-        default: ALL
-
-      end_year:
-        description: "연간 종료 연도"
-        required: true
-        type: string
-        default: "2025"
-
-      quarterly_years:
-        description: "분기 검색 연도"
-        required: true
-        type: string
-        default: "2024,2025"
-
-      resume:
-        description: "체크포인트 사용"
-        required: true
-        type: boolean
-        default: true
+  schedule:
+    - cron: "0 23 * * 0"
 
 permissions:
   contents: write
 
-concurrency:
-  group: korea-stock-screener
-  cancel-in-progress: false
-
 jobs:
-  screening:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-
-    defaults:
-      run:
-        shell: bash
+    timeout-minutes: 350
 
     steps:
-      # 1. 저장소 체크아웃
-      - name: 저장소 체크아웃
+      - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      # 2. Python 설치
-      - name: Python 설치
+      - name: Python Setup
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
-      # 3. 패키지 설치
-      - name: 패키지 설치
+      - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          pip install requests pandas streamlit
 
-      # 4. 문법 검사
-      - name: Python 문법 검사
-        run: |
-          python -m py_compile worker.py
-          python -m py_compile app.py
-
-      # 5. 실행 옵션 검증
-      - name: 실행 옵션 검증
+      - name: Run Stock Screener
         env:
-          MODE: ${{ inputs.mode }}
-          MARKET: ${{ inputs.market }}
-          END_YEAR: ${{ inputs.end_year }}
-          QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
-        run: |
-          [[ "$END_YEAR" =~ ^[0-9]{4}$ ]] || {
-            echo "::error::연간 종료 연도 오류"
-            exit 1
-          }
-
-          [[ "$MARKET" =~ ^(ALL|KOSPI|KOSDAQ|KONEX)$ ]] || {
-            echo "::error::시장 설정 오류"
-            exit 1
-          }
-
-          if [[ "$MODE" == "all" || "$MODE" == "quarterly" ]]; then
-            [[ "$QUARTERLY_YEARS" =~ ^[0-9]{4},[0-9]{4}$ ]] || {
-              echo "::error::분기 연도 형식 오류"
-              exit 1
-            }
-
-            OLD_YEAR="${QUARTERLY_YEARS%,*}"
-            NEW_YEAR="${QUARTERLY_YEARS#*,}"
-
-            (( OLD_YEAR < NEW_YEAR )) || {
-              echo "::error::분기 연도 순서 오류"
-              exit 1
-            }
-          fi
-
-      # 6. API 키 확인
-      - name: API 인증키 확인
-        env:
-          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
-          MODE: ${{ inputs.mode }}
-        run: |
-          test -n "$FIN_API_KEY" || {
-            echo "::error::FIN_API_KEY 누락"
-            exit 1
-          }
-
-          test -n "$KRX_API_KEY" || {
-            echo "::error::KRX_API_KEY 누락"
-            exit 1
-          }
-
-          if [[ "$MODE" == "all" || "$MODE" == "quarterly" ]]; then
-            test -n "$DART_API_KEY" || {
-              echo "::error::DART_API_KEY 누락"
-              exit 1
-            }
-          fi
-
-      # 7. 결과 디렉터리
-      - name: 결과 디렉터리 준비
-        run: |
-          mkdir -p results
-          mkdir -p results/checkpoints
-
-      # 8. 기존 체크포인트 확인
-      - name: 체크포인트 확인
-        env:
-          RESUME: ${{ inputs.resume }}
-        run: |
-          if [[ "$RESUME" == "true" ]]; then
-            echo "기존 체크포인트 사용 설정"
-
-            if [ -d results/checkpoints ]; then
-              find results/checkpoints -type f -print
-            fi
-          else
-            echo "새로운 검색 실행"
-          fi
-
-      # 9. 연간 검색
-      - name: 연간 재무 검색
-        if: inputs.mode == 'all' || inputs.mode == 'annual'
-        env:
-          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-          END_YEAR: ${{ inputs.end_year }}
-          MARKET: ${{ inputs.market }}
-          RESUME: ${{ inputs.resume }}
+          KRX_API_URL: ${{ secrets.KRX_API_URL }}
+          PYTHONUNBUFFERED: "1"
         run: |
-          ARGS=()
+          python worker.py --end-year 2026 --quarterly --quarterly-years 2024,2025 --resume
 
-          if [[ "$RESUME" == "true" ]]; then
-            ARGS+=(--resume)
-          fi
-
-          python worker.py \
-            --end-year "$END_YEAR" \
-            --market "$MARKET" \
-            "${ARGS[@]}"
-
-      # 10. 분기 검색
-      - name: 분기 재무 검색
-        if: inputs.mode == 'all' || inputs.mode == 'quarterly'
-        env:
-          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-          DART_API_KEY: ${{ secrets.DART_API_KEY }}
-          MARKET: ${{ inputs.market }}
-          QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
-          RESUME: ${{ inputs.resume }}
-        run: |
-          ARGS=()
-
-          if [[ "$RESUME" == "true" ]]; then
-            ARGS+=(--resume)
-          fi
-
-          python worker.py \
-            --quarterly \
-            --market "$MARKET" \
-            --quarterly-years "$QUARTERLY_YEARS" \
-            "${ARGS[@]}"
-
-      # 11. 통합 결과 생성
-      - name: 통합 결과 생성
-        if: success()
-        env:
-          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-          DART_API_KEY: ${{ secrets.DART_API_KEY }}
-        run: |
-          python worker.py --build-only
-
-      # 12. 결과 데이터 검증
-      - name: 결과 데이터 검증
-        if: always()
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          import pandas as pd
-
-          files = [
-              "results/latest.csv",
-              "results/latest_quarterly.csv"
-          ]
-
-          for filename in files:
-              path = Path(filename)
-
-              if not path.exists():
-                  print(f"NOTICE: {filename} 없음")
-                  continue
-
-              df = pd.read_csv(path)
-
-              print(f"\n파일: {filename}")
-              print(f"행 수: {len(df):,}")
-              print(f"컬럼 수: {len(df.columns)}")
-              print(f"컬럼: {df.columns.tolist()}")
-
-              if df.empty:
-                  print("WARNING: 데이터가 비어 있습니다.")
-
-              if "종목코드" in df.columns:
-                  print(
-                      "종목 수:",
-                      df["종목코드"].nunique()
-                  )
-          PY
-
-      # 13. 결과 아티팩트
-      - name: 실행 결과 아티팩트
+      - name: Upload Results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stock-results-${{ github.run_number }}
+          name: korea-stock-results
           path: results/
           if-no-files-found: warn
           retention-days: 30
 
-      # 14. Git 저장
-      - name: Git 결과 저장
+      - name: Save Results to Repository
         if: success()
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add results/
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Update stock screening results"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          else
-            echo "변경 사항 없음"
-          fi
+          git diff --cached --quiet || git commit -m "Update stock financial data"
+          git push
