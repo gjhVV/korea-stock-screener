@@ -25,7 +25,7 @@ from requests.adapters import HTTPAdapter
 # 1. 기본 설정
 # ============================================================
 
-VERSION = "4.5"
+VERSION = "4.6"
 
 BASE_DIR = Path(__file__).resolve().parent
 RESULT_DIR = BASE_DIR / "results"
@@ -212,23 +212,26 @@ def request_json(url, params=None, secret=None):
 # 4. 정규화
 # ============================================================
 
+
 def normalize_stock_code(value):
 
-    if value is None:
+    if value is None or pd.isna(value):
         return None
 
-    raw = str(value).strip()
-
-    if raw.lower() in ("", "nan", "none", "null"):
-        return None
+    raw = str(value).strip().upper()
 
     raw = re.sub(r"\.0$", "", raw)
     raw = re.sub(r"\s+", "", raw)
 
-    if not re.fullmatch(r"\d{1,6}", raw):
-        return None
+    # KRX 접두사 제거
+    if raw.startswith("A"):
+        raw = raw[1:]
 
-    return raw.zfill(6)
+    # 숫자 코드 정규화
+    if re.fullmatch(r"\d{1,6}", raw):
+        return raw.zfill(6)
+
+    return None
 
 
 def normalize_corp_code(value):
