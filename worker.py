@@ -14,10 +14,12 @@ def normalize_market(value):
         "유가증권": "KOSPI",
         "유가증권시장": "KOSPI",
         "KOSPI시장": "KOSPI",
+
         "KOSDAQ": "KOSDAQ",
         "코스닥": "KOSDAQ",
         "코스닥시장": "KOSDAQ",
         "KOSDAQ시장": "KOSDAQ",
+
         "KONEX": "KONEX",
         "코넥스": "KONEX",
         "코넥스시장": "KONEX",
@@ -28,15 +30,14 @@ def normalize_market(value):
 
 def get_krx_stocks():
     """
-    KRX 상장종목 조회 및 정규화.
+    KRX 전체 상장종목 조회 및 정규화.
 
-    개선 사항:
-    - 법인등록번호 누락 종목도 목록에서 보존
+    - 법인등록번호 누락 허용
     - 종목코드 6자리 통일
     - KOSPI/KOSDAQ/KONEX 구분
-    - 중복 종목 우선순위 적용
-    - 날짜별 조회 결과 검증
-    - 후속 재무정보 수집에 필요한 컬럼 유지
+    - 중복 종목 제거 및 기록
+    - 최근 영업일 탐색
+    - 데이터 품질 검증
     """
 
     from datetime import date, timedelta
@@ -53,7 +54,6 @@ def get_krx_stocks():
         "mrktCtg",
     ]
 
-    # 최근 영업일 데이터 탐색
     for offset in range(15):
 
         bas_dt = (
@@ -61,6 +61,7 @@ def get_krx_stocks():
         ).strftime("%Y%m%d")
 
         try:
+
             candidate = fetch_krx_pages(bas_dt)
 
             if not candidate:
@@ -81,29 +82,29 @@ def get_krx_stocks():
                 )
                 continue
 
-            # 종목코드 유효성 검사
             candidate_df["srtnCd"] = (
                 candidate_df["srtnCd"]
-                .astype("string")
+                .fillna("")
+                .astype(str)
                 .str.strip()
                 .str.replace(r"\.0$", "", regex=True)
-                .str.zfill(6)
             )
 
-            valid_codes = candidate_df[
-                "srtnCd"].str.fullmatch(
-                    r"\d{6}",
-                    na=False
-                )
+            valid_codes = candidate_df["srtnCd"].str.fullmatch(
+                r"\d{1,6}",
+                na=False
+            )
 
             candidate_df = candidate_df[
                 valid_codes
-            ]
+            ].copy()
+
+            candidate_df["srtnCd"] = (
+                candidate_df["srtnCd"].str.zfill(6)
+            )
 
             if candidate_df.empty:
-                log(
-                    f"KRX 유효 종목 없음: {bas_dt}"
-                )
+                log(f"KRX 유효 종목 없음: {bas_dt}")
                 continue
 
             rows = candidate_df.to_dict(
@@ -155,7 +156,7 @@ def get_krx_stocks():
         if col not in df.columns:
             df[col] = ""
 
-    # 문자열 정리
+    # 문자열 정규화
     for col in [
         "srtnCd",
         "itmsNm",
@@ -169,36 +170,14 @@ def get_krx_stocks():
             .str.strip()
         )
 
-    # 종목코드 정규화
+    # 종목코드
     df["srtnCd"] = (
         df["srtnCd"]
         .str.replace(r"\.0$", "", regex=True)
         .str.zfill(6)
     )
 
-    # 법인등록번호 정규화
-    df["crno"] = (
-        df["crno"]
-        .str.replace(r"\.0$", "", regex=True)
-        .str.replace(r"[^0-9]", "", regex=True)
-    )
-
-    # 종목명 정리
-    df["itmsNm"] = (
-        df["itmsNm"]
-        .str.replace(r"\s+", " ", regex=True)
-        .str.strip()
-    )
-
-    # 원본 시장명 보존
-    df["market_raw"] = df["mrktCtg"]
-
-    # 시장 정규화
-    df["mrktCtg"] = df["market_raw"].apply(
-        normalize_market
-    )
-
-    # 종목코드 검증
+    # 종목코드 유효성
     df = df[
         df["srtnCd"].str.fullmatch(
             r"\d{6}",
@@ -206,7 +185,13 @@ def get_krx_stocks():
         )
     ].copy()
 
-    # 종목명 검증
+    # 종목명
+    df["itmsNm"] = (
+        df["itmsNm"]
+        .str.replace(r"\s+", " ", regex=True)
+        .str.strip()
+    )
+
     df = df[
         df["itmsNm"].ne("")
     ].copy()
@@ -216,7 +201,13 @@ def get_krx_stocks():
             "유효한 KRX 종목이 없습니다."
         )
 
-    # 법인등록번호 유효 여부 별도 기록
+    # 법인등록번호
+    df["crno"] = (
+        df["crno"]
+        .str.replace(r"\.0$", "", regex=True)
+        .str.replace(r"[^0-9]", "", regex=True)
+    )
+
     df["crno_valid"] = (
         df["crno"].str.fullmatch(
             r"\d{13}",
@@ -224,7 +215,47 @@ def get_krx_stocks():
         )
     )
 
-    # 시장별 우선순위
+    # 원본 시장 구분 보존
+    df["market_raw"] = df["mrktCtg"]
+
+    # 시장 정규화
+    df["mrktCtg"] = (
+        df["market_raw"].apply(normalize_market)
+    )
+
+    # 중복 종목 기록
+    duplicate_mask = df.duplicated(
+        subset=["srtnCd"],
+        keep=False
+    )
+
+    duplicate_df = df[
+        duplicate_mask
+    ].copy()
+
+    if not duplicate_df.empty:
+
+        log(
+            f"KRX 중복 종목 레코드: "
+            f"{len(duplicate_df):,}건"
+        )
+
+        duplicate_path = (
+            Path("results") / "krx_duplicates.csv"
+        )
+
+        duplicate_path.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        duplicate_df.to_csv(
+            duplicate_path,
+            index=False,
+            encoding="utf-8-sig"
+        )
+
+    # 신뢰도 우선순위
     market_priority = {
         "KOSPI": 1,
         "KOSDAQ": 2,
@@ -238,12 +269,11 @@ def get_krx_stocks():
         .fillna(9)
     )
 
-    # 유효한 법인등록번호가 있는 레코드 우선
     df["_crno_priority"] = (
         ~df["crno_valid"]
     ).astype(int)
 
-    # 동일 종목코드 중 가장 신뢰도 높은 레코드 유지
+    # 중복 제거
     df = (
         df.sort_values(
             [
@@ -266,15 +296,20 @@ def get_krx_stocks():
         .reset_index(drop=True)
     )
 
-    # 수집 기준일 기록
     df["krx_bas_dt"] = selected_date
 
-    # 최종 검증
+    # 최종 데이터 검증
     if df["srtnCd"].duplicated().any():
         raise RuntimeError(
             "KRX 종목코드 중복이 남아 있습니다."
         )
 
+    if df["srtnCd"].isna().any():
+        raise RuntimeError(
+            "종목코드 누락이 발견되었습니다."
+        )
+
+    # 시장별 집계
     market_counts = (
         df["mrktCtg"]
         .value_counts()
@@ -285,22 +320,29 @@ def get_krx_stocks():
         df["crno_valid"].sum()
     )
 
+    unknown_count = int(
+        (df["mrktCtg"] == "UNKNOWN").sum()
+    )
+
+    log(f"KRX 기준일: {selected_date}")
+
     log(
-        f"KRX 기준일: {selected_date}"
+        f"KRX 최종 유효 종목: "
+        f"{len(df):,}개"
     )
 
     log(
-        f"KRX 최종 유효 종목: {len(df):,}개"
-    )
-
-    log(
-        f"법인등록번호 유효 종목: "
+        f"법인등록번호 유효: "
         f"{valid_crno_count:,}개"
     )
 
     log(
-        f"법인등록번호 누락 종목: "
+        f"법인등록번호 누락: "
         f"{len(df) - valid_crno_count:,}개"
+    )
+
+    log(
+        f"시장 미확인: {unknown_count:,}개"
     )
 
     log(
