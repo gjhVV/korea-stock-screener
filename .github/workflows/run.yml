@@ -1,1 +1,48 @@
 
+name: Korea Stock Screener
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 패키지 설치
+        run: pip install -r requirements.txt
+
+      - name: 재무 데이터 수집
+        env:
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          KRX_API_URL: ${{ secrets.KRX_API_URL }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: |
+          python stock_worker.py \
+            --end-year 2025 \
+            --market ALL \
+            --quarterly \
+            --quarterly-years 2024,2025 \
+            --resume
+
+      - name: 결과 저장
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add results/
+          git commit -m "Update financial data" || true
+          git push
+
