@@ -27,8 +27,9 @@ jobs:
       - name: 재무 데이터 수집
         env:
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-          KRX_API_URL: ${{ secrets.KRX_API_URL }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_URL: https://apis.data.go.kr/1160100/GetKrxListedInfoService_V2/getItemInfo_V2
         run: |
           python stock_worker.py \
             --end-year 2025 \
@@ -45,4 +46,3 @@ jobs:
           git add results/
           git commit -m "Update financial data" || true
           git push
-
