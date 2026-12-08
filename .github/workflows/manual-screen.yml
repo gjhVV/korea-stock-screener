@@ -1,118 +1,122 @@
 
-name: Manual Stock Screener
+name: Korea Stock Screener
 
 on:
   workflow_dispatch:
     inputs:
-      end_year:
-        description: "마지막 사업연도"
+      mode:
+        description: "검색 방식"
         required: true
-        default: "2025"
         type: choice
         options:
-          - "2025"
-          - "2024"
-          - "2023"
+          - all
+          - annual
+          - quarterly
+        default: all
 
       market:
         description: "검색 시장"
         required: true
-        default: "ALL"
         type: choice
         options:
-          - "ALL"
-          - "KOSPI"
-          - "KOSDAQ"
+          - ALL
+          - KOSPI
+          - KOSDAQ
+        default: ALL
+
+      end_year:
+        description: "연간 검색 종료 연도"
+        required: true
+        default: "2025"
 
       resume:
-        description: "이전 검색 이어서 진행"
+        description: "기존 체크포인트 사용"
         required: true
-        default: true
         type: boolean
-
-permissions:
-  contents: write
-
-concurrency:
-  group: manual-stock-screener
-  cancel-in-progress: false
+        default: true
 
 jobs:
-  screen:
+  screening:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
+
+    permissions:
+      contents: write
 
     steps:
-      - name: Checkout repository
+      - name: 저장소 체크아웃
         uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-          fetch-depth: 0
 
-      - name: Setup Python
+      - name: Python 설치
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install dependencies
+      - name: 패키지 설치
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run stock screener
-        id: screener
+      - name: API 인증키 확인
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-          RESUME: ${{ inputs.resume }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
-          if [ "$RESUME" = "true" ]; then
-            RESUME_ARG="--resume"
-          else
-            RESUME_ARG=""
+          test -n "$FIN_API_KEY" || exit 1
+          test -n "$KRX_API_KEY" || exit 1
+
+          if [ "${{ inputs.mode }}" = "quarterly" ] || [ "${{ inputs.mode }}" = "all" ]; then
+            test -n "$DART_API_KEY" || exit 1
+          fi
+
+      - name: 연간 검색
+        if: inputs.mode == 'annual' || inputs.mode == 'all'
+        env:
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+        run: |
+          RESUME=""
+          if [ "${{ inputs.resume }}" = "true" ]; then
+            RESUME="--resume"
           fi
 
           python worker.py \
             --end-year "${{ inputs.end_year }}" \
             --market "${{ inputs.market }}" \
-            $RESUME_ARG
+            $RESUME
 
-      # 성공 또는 실패 시 중간 데이터 보존
-      - name: Save results and checkpoints
-        if: always()
+      - name: 분기 검색
+        if: inputs.mode == 'quarterly' || inputs.mode == 'all'
+        env:
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
-          mkdir -p results
+          python worker.py \
+            --quarterly \
+            --market "${{ inputs.market }}"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add -A results/
-
-          if ! git diff --cached --quiet; then
-            git commit -m "Update stock screening results and checkpoints"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          else
-            echo "No result changes."
-          fi
-
-      # 실행 결과 및 오류 로그 보관
-      - name: Upload execution logs
+      - name: 검색 결과 저장
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stock-screener-${{ github.run_number }}
-          path: |
-            results/
-          if-no-files-found: ignore
+          name: stock-screening-results
+          path: results/
+          if-no-files-found: warn
           retention-days: 30
 
-      - name: Execution summary
-        if: always()
+      - name: GitHub 저장소에 결과 반영
+        if: success()
         run: |
-          echo "## Stock Screener Execution" >> "$GITHUB_STEP_SUMMARY"
-          echo "- End year: ${{ inputs.end_year }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Market: ${{ inputs.market }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Resume: ${{ inputs.resume }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Result: ${{ steps.screener.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add results/
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update stock screening results"
+            git push
+          fi
