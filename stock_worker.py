@@ -23,6 +23,7 @@ import pandas as pd
 # ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent
+
 RESULT_DIR = BASE_DIR / "results"
 CHECKPOINT_DIR = RESULT_DIR / "checkpoints"
 PART_DIR = RESULT_DIR / "parts"
@@ -33,7 +34,6 @@ for directory in (RESULT_DIR, CHECKPOINT_DIR, PART_DIR):
 DART_API_KEY = os.getenv("DART_API_KEY", "").strip()
 KRX_KEY = os.getenv("KRX_API_KEY", "").strip()
 
-# 금융위원회_KRX상장종목정보 공식 주소
 KRX_API_URL = (
     "https://apis.data.go.kr/1160100/"
     "GetKrxListedInfoService_V2/getItemInfo_V2"
@@ -110,34 +110,24 @@ def clean_error(error, secret=None):
 
     if secret:
         message = message.replace(secret, "***")
-        message = message.replace(
-            unquote(secret),
-            "***"
-        )
+        message = message.replace(unquote(secret), "***")
 
     return message[:1000]
 
 
 # ============================================================
-# 3. HTTP 세션 및 인증키 처리
+# 3. HTTP 세션
 # ============================================================
 
 SESSION = requests.Session()
 
 SESSION.headers.update({
-    "User-Agent": "KoreaStockScreener/4.0",
-    "Accept": "application/json",
+    "User-Agent": "KoreaStockScreener/4.1",
+    "Accept": "application/json, application/xml, text/xml, */*",
 })
 
 
 def normalize_service_key(key):
-    """
-    공공데이터포털 Encoding/Decoding 키 대응.
-
-    Encoding 키에 포함된 %XX를 한 번 복원한 뒤
-    requests가 URL 파라미터를 정상 인코딩하도록 처리.
-    Decoding 키는 그대로 사용.
-    """
     key = str(key or "").strip()
 
     if not key:
@@ -170,8 +160,12 @@ def request_response(url, params=None, secret=None):
                 )
 
             if response.status_code == 429:
-                time.sleep(2 ** attempt)
-                continue
+
+                if attempt < MAX_RETRIES - 1:
+                    time.sleep(2 ** attempt)
+                    continue
+
+                raise RuntimeError("API 요청 제한 초과: HTTP 429")
 
             response.raise_for_status()
 
@@ -193,6 +187,47 @@ def request_response(url, params=None, secret=None):
     )
 
 
+# ============================================================
+# 4. XML 변환
+# ============================================================
+
+def xml_element_to_dict(element):
+
+    children = list(element)
+
+    if not children:
+        return (element.text or "").strip()
+
+    result = {}
+
+    for child in children:
+
+        value = xml_element_to_dict(child)
+
+        if child.tag in result:
+
+            if not isinstance(result[child.tag], list):
+                result[child.tag] = [result[child.tag]]
+
+            result[child.tag].append(value)
+
+        else:
+            result[child.tag] = value
+
+    return result
+
+
+def xml_to_dict(root):
+
+    return {
+        root.tag: xml_element_to_dict(root)
+    }
+
+
+# ============================================================
+# 5. JSON/XML 통합 응답 처리
+# ============================================================
+
 def request_json(url, params=None, secret=None):
 
     response = request_response(
@@ -201,16 +236,44 @@ def request_json(url, params=None, secret=None):
         secret
     )
 
+    text = response.text.strip()
+
+    if not text:
+        raise RuntimeError("API 응답이 비어 있습니다.")
+
+    content_type = response.headers.get(
+        "Content-Type", ""
+    ).lower()
+
+    is_xml = (
+        "xml" in content_type
+        or text.startswith("<?xml")
+        or text.startswith("<response")
+    )
+
+    if is_xml:
+
+        try:
+
+            root = ET.fromstring(text)
+
+            return xml_to_dict(root)
+
+        except ET.ParseError as error:
+
+            raise RuntimeError(
+                "XML 응답 파싱 오류: " + text[:500]
+            ) from error
+
     try:
+
         data = response.json()
 
-    except ValueError as error:
-
-        content = response.text[:500]
+    except ValueError:
 
         raise RuntimeError(
-            "JSON 응답 오류: " + content
-        ) from error
+            "JSON/XML 응답 오류: " + text[:500]
+        )
 
     if not isinstance(data, dict):
         raise RuntimeError(
@@ -221,7 +284,7 @@ def request_json(url, params=None, secret=None):
 
 
 # ============================================================
-# 4. 데이터 정규화
+# 6. 데이터 정규화
 # ============================================================
 
 def normalize_stock_code(value):
@@ -244,11 +307,7 @@ def normalize_corp_code(value):
     if value is None or pd.isna(value):
         return None
 
-    raw = re.sub(
-        r"[^0-9]",
-        "",
-        str(value).strip()
-    )
+    raw = re.sub(r"[^0-9]", "", str(value).strip())
 
     return raw if re.fullmatch(r"\d{8}", raw) else None
 
@@ -297,6 +356,7 @@ def parse_amount(value):
         raw = raw[1:-1]
 
     try:
+
         amount = float(raw)
 
         return -amount if negative else amount
@@ -306,7 +366,7 @@ def parse_amount(value):
 
 
 # ============================================================
-# 5. CSV 저장
+# 7. CSV 저장
 # ============================================================
 
 def save_records(records, path):
@@ -322,9 +382,7 @@ def save_records(records, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    temporary = path.with_suffix(
-        path.suffix + ".tmp"
-    )
+    temporary = path.with_suffix(path.suffix + ".tmp")
 
     df.to_csv(
         temporary,
@@ -356,10 +414,11 @@ def read_csv_safe(path):
 
 
 # ============================================================
-# 6. 체크포인트
+# 8. 체크포인트
 # ============================================================
 
 def safe_token(value):
+
     return re.sub(
         r"[^A-Za-z0-9_-]",
         "",
@@ -389,12 +448,7 @@ def checkpoint_path(mode, year, code, report=""):
 
 def is_completed(mode, year, code, report=""):
 
-    path = checkpoint_path(
-        mode,
-        year,
-        code,
-        report
-    )
+    path = checkpoint_path(mode, year, code, report)
 
     if not path.exists():
         return False
@@ -419,12 +473,7 @@ def save_checkpoint(
     status="completed"
 ):
 
-    path = checkpoint_path(
-        mode,
-        year,
-        code,
-        report
-    )
+    path = checkpoint_path(mode, year, code, report)
 
     temporary = path.with_suffix(".tmp")
 
@@ -444,7 +493,7 @@ def save_checkpoint(
 
 
 # ============================================================
-# 7. 오류 기록
+# 9. 오류 기록
 # ============================================================
 
 def save_error(mode, year, code, error, report=""):
@@ -456,13 +505,8 @@ def save_error(mode, year, code, error, report=""):
         "year": str(year),
         "report": str(report),
         "stock_code": str(code),
-        "error": clean_error(
-            error,
-            DART_API_KEY
-        ),
-        "updated_at": time.strftime(
-            "%Y-%m-%d %H:%M:%S"
-        ),
+        "error": clean_error(error, DART_API_KEY),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
     old = read_csv_safe(path)
@@ -476,39 +520,55 @@ def save_error(mode, year, code, error, report=""):
 
 
 # ============================================================
-# 8. 금융위원회 KRX API 응답 처리
+# 10. KRX 응답 정규화
 # ============================================================
 
 def extract_krx_items(data):
 
-    body = data.get("response", data)
+    # XML 응답
+    if "response" in data:
 
-    if not isinstance(body, dict):
-        raise RuntimeError("KRX 응답 구조 오류")
+        response = data["response"]
 
-    header = body.get("header", {})
+    else:
 
-    if isinstance(header, dict):
+        response = data
 
-        result_code = str(
-            header.get("resultCode", "00")
+    if not isinstance(response, dict):
+        raise RuntimeError("KRX response 구조 오류")
+
+    header = response.get("header", {})
+
+    if not isinstance(header, dict):
+        header = {}
+
+    result_code = str(
+        header.get("resultCode", "00")
+    )
+
+    result_msg = str(
+        header.get("resultMsg", "")
+    )
+
+    if result_code not in ("00", "0", "200"):
+
+        raise RuntimeError(
+            f"KRX API 오류 [{result_code}]: {result_msg}"
         )
 
-        if result_code not in ("00", "0", "200"):
+    body = response.get("body", {})
 
-            raise RuntimeError(
-                "KRX API 오류 ["
-                + result_code
-                + "]: "
-                + str(header.get("resultMsg", ""))
-            )
-
-    response_body = body.get("body", {})
-
-    if not isinstance(response_body, dict):
+    if not isinstance(body, dict):
         raise RuntimeError("KRX body 형식 오류")
 
-    items = response_body.get("items", [])
+    total_count = body.get("totalCount", 0)
+
+    try:
+        total_count = int(total_count or 0)
+    except (ValueError, TypeError):
+        total_count = 0
+
+    items = body.get("items", [])
 
     if isinstance(items, dict):
         items = items.get("item", [])
@@ -522,11 +582,11 @@ def extract_krx_items(data):
     if not isinstance(items, list):
         raise RuntimeError("KRX items 형식 오류")
 
-    return items, response_body
+    return items, body, total_count
 
 
 # ============================================================
-# 9. KRX 페이지 수집
+# 11. KRX 페이지 수집
 # ============================================================
 
 def fetch_krx_pages(bas_dt):
@@ -537,8 +597,10 @@ def fetch_krx_pages(bas_dt):
     service_key = normalize_service_key(KRX_KEY)
 
     rows = []
+
     page = 1
     page_size = 1000
+    total_count = None
 
     while True:
 
@@ -556,24 +618,30 @@ def fetch_krx_pages(bas_dt):
             KRX_KEY
         )
 
-        items, body = extract_krx_items(data)
+        items, body, count = extract_krx_items(data)
+
+        if total_count is None:
+            total_count = count
+
+            log(
+                f"KRX {bas_dt}: 전체 {total_count:,}개"
+            )
+
+        if count == 0:
+            return []
 
         if not items:
             break
 
         rows.extend(items)
 
-        total_count = body.get("totalCount")
+        log(
+            f"KRX 페이지 {page}: "
+            f"{len(rows):,}/{total_count:,}"
+        )
 
-        if total_count is not None:
-
-            try:
-
-                if len(rows) >= int(total_count):
-                    break
-
-            except (ValueError, TypeError):
-                pass
+        if len(rows) >= total_count:
+            break
 
         if len(items) < page_size:
             break
@@ -586,7 +654,7 @@ def fetch_krx_pages(bas_dt):
 
 
 # ============================================================
-# 10. KRX 전체 상장종목 수집
+# 12. KRX 상장종목 수집
 # ============================================================
 
 def get_krx_stocks():
@@ -597,7 +665,6 @@ def get_krx_stocks():
     selected_date = None
     last_error = None
 
-    # 최근 30일 내 가장 최근 데이터 검색
     for offset in range(30):
 
         bas_dt = (
@@ -611,21 +678,22 @@ def get_krx_stocks():
             rows = fetch_krx_pages(bas_dt)
 
             if not rows:
+
+                log(
+                    f"KRX 데이터 없음: {bas_dt}"
+                )
+
                 continue
 
             df = pd.DataFrame(rows)
 
-            # 금융위원회 API 실제 필드
             required = [
                 "srtnCd",
                 "itmsNm",
                 "mrktCtg",
             ]
 
-            if not all(
-                col in df.columns
-                for col in required
-            ):
+            if not all(col in df.columns for col in required):
 
                 raise RuntimeError(
                     "KRX 필드 누락: "
@@ -715,12 +783,8 @@ def get_krx_stocks():
 
     df["krx_bas_dt"] = selected_date
 
-    # 중복 종목 기록
     duplicates = df[
-        df.duplicated(
-            "srtnCd",
-            keep=False
-        )
+        df.duplicated("srtnCd", keep=False)
     ].copy()
 
     save_records(
@@ -728,7 +792,6 @@ def get_krx_stocks():
         RESULT_DIR / "krx_duplicates.csv"
     )
 
-    # 시장 분류 충돌 기록
     market_counts = (
         df.groupby("srtnCd")["mrktCtg"].nunique()
     )
@@ -746,7 +809,6 @@ def get_krx_stocks():
         RESULT_DIR / "krx_market_conflicts.csv"
     )
 
-    # 대표 종목 선택
     df["_crno_priority"] = (
         ~df["crno_valid"]
     ).astype(int)
@@ -768,10 +830,7 @@ def get_krx_stocks():
             "_market_priority",
             "itmsNm",
         ])
-        .drop_duplicates(
-            "srtnCd",
-            keep="first"
-        )
+        .drop_duplicates("srtnCd", keep="first")
         .drop(columns=[
             "_crno_priority",
             "_market_priority",
@@ -784,22 +843,18 @@ def get_krx_stocks():
         RESULT_DIR / "krx_stocks.csv"
     )
 
-    log(
-        f"KRX 수집 완료: {len(df):,}개"
-    )
+    log(f"KRX 수집 완료: {len(df):,}개")
 
     log(
         "시장별 종목: "
-        + str(
-            df["mrktCtg"].value_counts().to_dict()
-        )
+        + str(df["mrktCtg"].value_counts().to_dict())
     )
 
     return df
 
 
 # ============================================================
-# 11. DART 기업코드 수집
+# 13. DART 기업코드 수집
 # ============================================================
 
 def get_dart_corp_codes(force_refresh=False):
@@ -807,9 +862,7 @@ def get_dart_corp_codes(force_refresh=False):
     if not DART_API_KEY:
         raise FatalAPIError("DART_API_KEY가 없습니다.")
 
-    cache_path = (
-        RESULT_DIR / "dart_corp_codes.csv"
-    )
+    cache_path = RESULT_DIR / "dart_corp_codes.csv"
 
     if not force_refresh and cache_path.exists():
 
@@ -830,10 +883,7 @@ def get_dart_corp_codes(force_refresh=False):
 
             return cached
 
-    url = (
-        DART_API_URL.rstrip("/")
-        + "/corpCode.xml"
-    )
+    url = DART_API_URL.rstrip("/") + "/corpCode.xml"
 
     log("DART 기업코드 ZIP 다운로드")
 
@@ -867,8 +917,7 @@ def get_dart_corp_codes(force_refresh=False):
     with zipfile.ZipFile(BytesIO(content)) as archive:
 
         xml_files = [
-            name
-            for name in archive.namelist()
+            name for name in archive.namelist()
             if name.lower().endswith(".xml")
         ]
 
@@ -895,19 +944,14 @@ def get_dart_corp_codes(force_refresh=False):
         )
 
         records.append({
-
             "corp_code": corp_code,
-
             "corp_name": (
                 item.findtext("corp_name") or ""
             ).strip(),
-
             "stock_code": stock_code,
-
             "modify_date": (
                 item.findtext("modify_date") or ""
             ).strip(),
-
         })
 
     if not records:
@@ -927,24 +971,22 @@ def get_dart_corp_codes(force_refresh=False):
 
 
 # ============================================================
-# 12. KRX - DART 기업코드 매칭
+# 14. KRX - DART 기업코드 매칭
 # ============================================================
 
 def merge_dart_codes(stocks, force_refresh=False):
 
     log("KRX - DART 기업코드 매칭 시작")
 
-    dart = get_dart_corp_codes(
-        force_refresh
+    dart = get_dart_corp_codes(force_refresh)
+
+    dart["stock_code"] = dart["stock_code"].apply(
+        normalize_stock_code
     )
 
-    dart["stock_code"] = dart[
-        "stock_code"
-    ].apply(normalize_stock_code)
-
-    dart["corp_code"] = dart[
-        "corp_code"
-    ].apply(normalize_corp_code)
+    dart["corp_code"] = dart["corp_code"].apply(
+        normalize_corp_code
+    )
 
     dart = dart[
         dart["stock_code"].notna()
@@ -952,10 +994,7 @@ def merge_dart_codes(stocks, force_refresh=False):
     ].copy()
 
     duplicates = dart[
-        dart.duplicated(
-            "stock_code",
-            keep=False
-        )
+        dart.duplicated("stock_code", keep=False)
     ].copy()
 
     save_records(
@@ -965,24 +1004,17 @@ def merge_dart_codes(stocks, force_refresh=False):
 
     dart = (
         dart.sort_values(
-            [
-                "stock_code",
-                "modify_date",
-                "corp_code",
-            ],
+            ["stock_code", "modify_date", "corp_code"],
             ascending=[True, False, True]
         )
-        .drop_duplicates(
-            "stock_code",
-            keep="first"
-        )
+        .drop_duplicates("stock_code", keep="first")
     )
 
     stocks = stocks.copy()
 
-    stocks["srtnCd"] = stocks[
-        "srtnCd"
-    ].apply(normalize_stock_code)
+    stocks["srtnCd"] = stocks["srtnCd"].apply(
+        normalize_stock_code
+    )
 
     stocks = stocks[
         stocks["srtnCd"].notna()
@@ -1001,11 +1033,7 @@ def merge_dart_codes(stocks, force_refresh=False):
 
     merged = stocks.merge(
         dart[
-            [
-                "stock_code",
-                "corp_code",
-                "corp_name",
-            ]
+            ["stock_code", "corp_code", "corp_name"]
         ],
         left_on="srtnCd",
         right_on="stock_code",
@@ -1013,10 +1041,7 @@ def merge_dart_codes(stocks, force_refresh=False):
         validate="many_to_one"
     )
 
-    merged.drop(
-        columns=["stock_code"],
-        inplace=True
-    )
+    merged.drop(columns=["stock_code"], inplace=True)
 
     merged["dart_linked"] = (
         merged["corp_code"].notna()
@@ -1037,35 +1062,23 @@ def merge_dart_codes(stocks, force_refresh=False):
         RESULT_DIR / "krx_stocks.csv"
     )
 
-    linked = int(
-        merged["dart_linked"].sum()
-    )
+    linked = int(merged["dart_linked"].sum())
 
     log(f"전체 종목: {len(merged):,}")
     log(f"DART 연결 성공: {linked:,}")
-    log(
-        f"DART 연결 실패: {len(merged) - linked:,}"
-    )
+    log(f"DART 연결 실패: {len(merged) - linked:,}")
 
     if len(merged):
-        log(
-            f"연결률: "
-            f"{linked / len(merged) * 100:.2f}%"
-        )
+        log(f"연결률: {linked / len(merged) * 100:.2f}%")
 
     return merged
 
 
 # ============================================================
-# 13. DART 재무 API
+# 15. DART 재무 API
 # ============================================================
 
-def fetch_dart_financial(
-    stock,
-    year,
-    reprt_code,
-    fs_div
-):
+def fetch_dart_financial(stock, year, reprt_code, fs_div):
 
     corp_code = normalize_corp_code(
         stock.get("corp_code")
@@ -1093,9 +1106,7 @@ def fetch_dart_financial(
         DART_API_KEY
     )
 
-    status = str(
-        data.get("status", "")
-    )
+    status = str(data.get("status", ""))
 
     if status == "013":
         return []
@@ -1116,22 +1127,16 @@ def fetch_dart_financial(
     items = data.get("list", [])
 
     if not isinstance(items, list):
-        raise RuntimeError(
-            "DART list 응답 형식 오류"
-        )
+        raise RuntimeError("DART list 응답 형식 오류")
 
     return items
 
 
 # ============================================================
-# 14. 연결재무제표 우선 / 별도재무제표 대체
+# 16. 연결재무제표 우선 / 별도재무제표 대체
 # ============================================================
 
-def fetch_financial_with_fallback(
-    stock,
-    year,
-    reprt_code
-):
+def fetch_financial_with_fallback(stock, year, reprt_code):
 
     cfs = fetch_dart_financial(
         stock,
@@ -1157,7 +1162,7 @@ def fetch_financial_with_fallback(
 
 
 # ============================================================
-# 15. 재무 계정 표준화
+# 17. 재무 계정 표준화
 # ============================================================
 
 def identify_metric(item):
@@ -1184,7 +1189,7 @@ def identify_metric(item):
 
 
 # ============================================================
-# 16. 재무 데이터 추출
+# 18. 재무 데이터 추출
 # ============================================================
 
 def extract_financial_records(
@@ -1221,31 +1226,13 @@ def extract_financial_records(
             continue
 
         candidates[metric].append({
-
             "priority": priority,
-
-            "account_id": str(
-                item.get("account_id", "")
-            ),
-
-            "account_name": str(
-                item.get("account_nm", "")
-            ),
-
+            "account_id": str(item.get("account_id", "")),
+            "account_name": str(item.get("account_nm", "")),
             "amount": amount,
-
-            "currency": str(
-                item.get("currency", "KRW")
-            ),
-
-            "thstrm_nm": str(
-                item.get("thstrm_nm", "")
-            ),
-
-            "frmtrm_nm": str(
-                item.get("frmtrm_nm", "")
-            ),
-
+            "currency": str(item.get("currency", "KRW")),
+            "thstrm_nm": str(item.get("thstrm_nm", "")),
+            "frmtrm_nm": str(item.get("frmtrm_nm", "")),
         })
 
     output = []
@@ -1268,47 +1255,30 @@ def extract_financial_records(
         amount = selected["amount"]
 
         output.append({
-
             "종목코드": stock["srtnCd"],
             "종목명": stock["itmsNm"],
             "시장": stock["mrktCtg"],
-
             "corp_code": stock["corp_code"],
-
             "재무제표": fs_div,
-
             "연도": int(year),
             "분기": quarter,
-
             "항목": metric,
-
             "계정명": selected["account_name"],
             "계정ID": selected["account_id"],
-
             "원본금액": amount,
-
-            "금액(억원)": (
-                amount / AMOUNT_DIVISOR
-            ),
-
+            "금액(억원)": amount / AMOUNT_DIVISOR,
             "통화": selected["currency"],
-
             "보고서코드": reprt_code,
-
             "당기명": selected["thstrm_nm"],
             "전기명": selected["frmtrm_nm"],
-
-            "데이터구분": (
-                "누적" if quarter else "연간"
-            ),
-
+            "데이터구분": "누적" if quarter else "연간",
         })
 
     return output
 
 
 # ============================================================
-# 17. 종목별 재무정보 수집
+# 19. 종목별 재무정보 수집
 # ============================================================
 
 def collect_one_report(
@@ -1342,11 +1312,6 @@ def collect_one_report(
                 output_path
             ).to_dict("records")
 
-        log(
-            f"저장 파일 누락, 재수집: "
-            f"{code} {report_key}"
-        )
-
     items, fs_div = fetch_financial_with_fallback(
         stock,
         year,
@@ -1362,10 +1327,7 @@ def collect_one_report(
         fs_div
     )
 
-    save_records(
-        records,
-        output_path
-    )
+    save_records(records, output_path)
 
     save_checkpoint(
         mode,
@@ -1379,7 +1341,7 @@ def collect_one_report(
 
 
 # ============================================================
-# 18. 시장 필터
+# 20. 시장 필터
 # ============================================================
 
 def filter_market(stocks, market):
@@ -1394,10 +1356,7 @@ def filter_market(stocks, market):
 
 def get_linked_stocks(stocks, market):
 
-    stocks = filter_market(
-        stocks,
-        market
-    )
+    stocks = filter_market(stocks, market)
 
     if "dart_linked" in stocks.columns:
 
@@ -1420,35 +1379,20 @@ def get_linked_stocks(stocks, market):
 
 
 # ============================================================
-# 19. 연간 데이터 수집
+# 21. 연간 데이터 수집
 # ============================================================
 
-def run_annual(
-    stocks,
-    end_year,
-    market,
-    resume
-):
+def run_annual(stocks, end_year, market, resume):
 
-    stocks = get_linked_stocks(
-        stocks,
-        market
-    )
+    stocks = get_linked_stocks(stocks, market)
 
     start_year = end_year - 4
 
-    log(
-        f"연간 수집 대상: {len(stocks):,}개"
-    )
+    log(f"연간 수집 대상: {len(stocks):,}개")
 
-    for year in range(
-        start_year,
-        end_year + 1
-    ):
+    for year in range(start_year, end_year + 1):
 
-        log(
-            f"연간 수집 시작: {year}"
-        )
+        log(f"연간 수집 시작: {year}")
 
         success = 0
         failure = 0
@@ -1480,10 +1424,7 @@ def run_annual(
 
                 log(
                     f"연간 실패 {stock['srtnCd']}: "
-                    + clean_error(
-                        error,
-                        DART_API_KEY
-                    )
+                    + clean_error(error, DART_API_KEY)
                 )
 
                 save_error(
@@ -1497,8 +1438,7 @@ def run_annual(
             if index % 100 == 0:
 
                 log(
-                    f"{year}: "
-                    f"{index:,}/{len(stocks):,}"
+                    f"{year}: {index:,}/{len(stocks):,}"
                 )
 
             time.sleep(REQUEST_INTERVAL)
@@ -1512,24 +1452,14 @@ def run_annual(
 
 
 # ============================================================
-# 20. 분기 누적 데이터 수집
+# 22. 분기 누적 데이터 수집
 # ============================================================
 
-def run_quarterly(
-    stocks,
-    years,
-    market,
-    resume
-):
+def run_quarterly(stocks, years, market, resume):
 
-    stocks = get_linked_stocks(
-        stocks,
-        market
-    )
+    stocks = get_linked_stocks(stocks, market)
 
-    log(
-        f"분기 수집 대상: {len(stocks):,}개"
-    )
+    log(f"분기 수집 대상: {len(stocks):,}개")
 
     reports = [
         ("Q1", REPORT_CODES[1]),
@@ -1543,8 +1473,7 @@ def run_quarterly(
         for quarter, reprt_code in reports:
 
             log(
-                f"분기 누적 수집 시작: "
-                f"{year} {quarter}"
+                f"분기 누적 수집 시작: {year} {quarter}"
             )
 
             success = 0
@@ -1578,10 +1507,7 @@ def run_quarterly(
                     log(
                         f"분기 실패 {stock['srtnCd']} "
                         f"{year} {quarter}: "
-                        + clean_error(
-                            error,
-                            DART_API_KEY
-                        )
+                        + clean_error(error, DART_API_KEY)
                     )
 
                     save_error(
@@ -1610,7 +1536,7 @@ def run_quarterly(
 
 
 # ============================================================
-# 21. 수집 파트 통합
+# 23. 수집 파트 통합
 # ============================================================
 
 def collect_part_files(mode):
@@ -1640,14 +1566,11 @@ def collect_part_files(mode):
     if not frames:
         return pd.DataFrame()
 
-    return pd.concat(
-        frames,
-        ignore_index=True
-    )
+    return pd.concat(frames, ignore_index=True)
 
 
 # ============================================================
-# 22. 연간 결과 통합
+# 24. 연간 결과 통합
 # ============================================================
 
 def build_annual_results():
@@ -1685,27 +1608,18 @@ def build_annual_results():
     )
 
     df = df.sort_values(
-        [
-            "종목코드",
-            "연도",
-            "항목",
-        ]
+        ["종목코드", "연도", "항목"]
     ).reset_index(drop=True)
 
-    save_records(
-        df,
-        RESULT_DIR / "latest.csv"
-    )
+    save_records(df, RESULT_DIR / "latest.csv")
 
-    log(
-        f"연간 통합 완료: {len(df):,}행"
-    )
+    log(f"연간 통합 완료: {len(df):,}행")
 
     return df
 
 
 # ============================================================
-# 23. 누적 실적 -> 실제 분기 실적
+# 25. 누적 실적 -> 실제 분기 실적
 # ============================================================
 
 def convert_cumulative_to_quarterly():
@@ -1745,9 +1659,7 @@ def convert_cumulative_to_quarterly():
         ]
     ).copy()
 
-    df["분기번호"] = (
-        df["분기번호"].astype(int)
-    )
+    df["분기번호"] = df["분기번호"].astype(int)
 
     keys = [
         "종목코드",
@@ -1772,9 +1684,7 @@ def convert_cumulative_to_quarterly():
         dropna=False
     ):
 
-        group = group.sort_values(
-            "분기번호"
-        )
+        group = group.sort_values("분기번호")
 
         values = {
             int(row["분기번호"]): row
@@ -1801,8 +1711,6 @@ def convert_cumulative_to_quarterly():
             else:
 
                 if previous is None:
-
-                    previous = current
                     continue
 
                 previous_amount = float(
@@ -1817,7 +1725,6 @@ def convert_cumulative_to_quarterly():
 
             record["분기"] = quarter
             record["분기번호"] = quarter
-
             record["원본금액"] = actual_amount
 
             record["금액(억원)"] = (
@@ -1825,7 +1732,6 @@ def convert_cumulative_to_quarterly():
             )
 
             record["데이터구분"] = "실제분기"
-
             record["누적금액"] = current_amount
 
             record["계산방식"] = (
@@ -1857,15 +1763,14 @@ def convert_cumulative_to_quarterly():
     )
 
     log(
-        f"실제 분기 실적 계산 완료: "
-        f"{len(result):,}행"
+        f"실제 분기 실적 계산 완료: {len(result):,}행"
     )
 
     return result
 
 
 # ============================================================
-# 24. 데이터 검증
+# 26. 데이터 검증
 # ============================================================
 
 def validate_financial_data():
@@ -1894,7 +1799,6 @@ def validate_financial_data():
         reports.append({
 
             "dataset": name,
-
             "rows": len(df),
 
             "missing_amount": int(
@@ -1932,7 +1836,7 @@ def validate_financial_data():
 
 
 # ============================================================
-# 25. 실행 정보
+# 27. 실행 정보
 # ============================================================
 
 def save_run_info(
@@ -1954,28 +1858,19 @@ def save_run_info(
 
     info = {
 
-        "project": "Korea Stock Screener 4.0",
+        "project": "Korea Stock Screener 4.1",
 
         "updated_at": time.strftime(
             "%Y-%m-%d %H:%M:%S"
         ),
 
         "end_year": end_year,
-
         "market": market,
-
         "total_stocks": len(stocks),
-
         "dart_linked": int(linked.sum()),
-
-        "dart_unlinked": int(
-            (~linked).sum()
-        ),
-
+        "dart_unlinked": int((~linked).sum()),
         "quarterly": quarterly,
-
         "quarterly_years": years,
-
         "krx_api": KRX_API_URL,
 
     }
@@ -1997,7 +1892,7 @@ def save_run_info(
 
 
 # ============================================================
-# 26. 결과 통합
+# 28. 결과 통합
 # ============================================================
 
 def build_results():
@@ -2022,13 +1917,13 @@ def build_results():
 
 
 # ============================================================
-# 27. CLI
+# 29. CLI
 # ============================================================
 
 def parse_args():
 
     parser = argparse.ArgumentParser(
-        description="Korea Stock Screener 4.0"
+        description="Korea Stock Screener 4.1"
     )
 
     parser.add_argument(
@@ -2082,7 +1977,7 @@ def parse_args():
 
 
 # ============================================================
-# 28. 메인
+# 30. 메인
 # ============================================================
 
 def main():
@@ -2096,19 +1991,13 @@ def main():
         return
 
     if not KRX_KEY:
-        raise FatalAPIError(
-            "KRX_API_KEY가 없습니다."
-        )
+        raise FatalAPIError("KRX_API_KEY가 없습니다.")
 
     if not DART_API_KEY:
-        raise FatalAPIError(
-            "DART_API_KEY가 없습니다."
-        )
+        raise FatalAPIError("DART_API_KEY가 없습니다.")
 
     if args.end_year < 2000:
-        raise ValueError(
-            "종료 연도가 잘못되었습니다."
-        )
+        raise ValueError("종료 연도가 잘못되었습니다.")
 
     try:
 
@@ -2139,7 +2028,7 @@ def main():
         )
 
     log("=" * 60)
-    log("Korea Stock Screener 4.0 시작")
+    log("Korea Stock Screener 4.1 시작")
     log("=" * 60)
 
     log("1. KRX 상장종목 수집")
@@ -2188,7 +2077,7 @@ def main():
     build_results()
 
     log("=" * 60)
-    log("Korea Stock Screener 4.0 완료")
+    log("Korea Stock Screener 4.1 완료")
     log("=" * 60)
 
 
