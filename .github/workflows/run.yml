@@ -4,45 +4,56 @@ name: Korea Stock Screener
 on:
   workflow_dispatch:
 
+  schedule:
+    - cron: "0 22 * * 1-5"
+
 permissions:
   contents: write
 
+concurrency:
+  group: korea-stock-screener
+  cancel-in-progress: false
+
 jobs:
-  collect:
+  stock-screening:
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: Python 설치
+      - name: Python Setup
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
+          cache: pip
 
-      - name: 패키지 설치
-        run: pip install -r requirements.txt
-
-      - name: 재무 데이터 수집
-        env:
-          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-          DART_API_KEY: ${{ secrets.DART_API_KEY }}
-          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
-          KRX_API_URL: https://apis.data.go.kr/1160100/GetKrxListedInfoService_V2/getItemInfo_V2
+      - name: Install Dependencies
         run: |
-          python stock_worker.py \
-            --end-year 2025 \
-            --market ALL \
-            --quarterly \
-            --quarterly-years 2024,2025 \
-            --resume
+          python -m pip install --upgrade pip
+          pip install pandas requests
 
-      - name: 결과 저장
-        if: always()
+      - name: Run Stock Worker
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
+        run: |
+          python stock_worker.py --workers 5 --resume
+
+      - name: Save Results
+        if: success()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add results/
-          git commit -m "Update financial data" || true
-          git push
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Update stock screening results"
+            git push
+          else
+            echo "No changes"
+          fi
