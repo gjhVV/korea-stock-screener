@@ -1,1396 +1,1944 @@
-
-import json
+import os
 import re
+import sys
+import json
+import time
+import argparse
+import logging
+import zipfile
+import xml.etree.ElementTree as ET
+
+from io import BytesIO
 from pathlib import Path
-from datetime import datetime
+from datetime import date, timedelta
+from urllib.parse import unquote
 
-import numpy as np
+import requests
 import pandas as pd
-import streamlit as st
+from dotenv import load_dotenv
 
+============================================================
 
-# =========================================================
-# 1. 기본 설정
-# =========================================================
+1. 기본 설정
 
-st.set_page_config(
-    page_title="국내 주식 통합 재무 분석 시스템",
-    page_icon="📈",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+============================================================
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(file).resolve().parent
+
+.env 자동 로딩
+
+load_dotenv(BASE_DIR / ".env")
+
 RESULT_DIR = BASE_DIR / "results"
+CHECKPOINT_DIR = RESULT_DIR / "checkpoints"
+PART_DIR = RESULT_DIR / "parts"
 
-ANNUAL_FILE = RESULT_DIR / "latest.csv"
-QUARTERLY_FILE = RESULT_DIR / "latest_quarterly.csv"
-INFO_FILE = RESULT_DIR / "run_info.json"
-ERROR_FILE = RESULT_DIR / "errors.csv"
-QUARTERLY_ERROR_FILE = RESULT_DIR / "quarterly_errors.csv"
+for directory in (RESULT_DIR, CHECKPOINT_DIR, PART_DIR):
+directory.mkdir(parents=True, exist_ok=True)
 
-ACTIONS_URL = (
-    "https://github.com/gjhVV/"
-    "korea-stock-screener/actions"
+DART_API_KEY = os.getenv("DART_API_KEY", "").strip()
+KRX_KEY = os.getenv("KRX_API_KEY", "").strip()
+
+DART_API_URL = os.getenv(
+"DART_API_URL",
+"https://opendart.fss.or.kr/api"
+).strip()
+
+KRX_API_URL = (
+"https://apis.data.go.kr/1160100/"
+"GetKrxListedInfoService_V2/getItemInfo_V2"
 )
 
+REQUEST_TIMEOUT = 40
+MAX_RETRIES = 4
+REQUEST_INTERVAL = 0.2
+AMOUNT_DIVISOR = 100_000_000
 
-# =========================================================
-# 2. 화면 디자인
-# =========================================================
+MARKETS = ["ALL", "KOSPI", "KOSDAQ", "KONEX"]
 
-st.markdown("""
-<style>
-.block-container {
-    padding-top: 1.2rem;
-    padding-bottom: 3rem;
+REPORT_CODES = {
+1: "11013",
+2: "11012",
+3: "11014",
+4: "11011",
 }
 
-div[data-testid="stMetric"] {
-    background: rgba(128,128,128,0.07);
-    border: 1px solid rgba(128,128,128,0.15);
-    padding: 15px;
-    border-radius: 12px;
+METRIC_ACCOUNT_IDS = {
+"revenue": {
+"ifrs-full-revenue",
+"ifrs-full-revenuefromcontractswithcustomers",
+"dart_Revenue",
+},
+"operating_profit": {
+"dart_OperatingIncomeLoss",
+"ifrs-full-operatingprofitloss",
+},
 }
 
-div[data-testid="stMetricValue"] {
-    font-size: 25px;
+METRIC_NAMES = {
+"revenue": {
+"매출액",
+"수익(매출액)",
+"영업수익",
+"매출",
+},
+"operating_profit": {
+"영업이익",
+"영업이익(손실)",
+},
 }
 
-section[data-testid="stSidebar"] {
-    min-width: 260px;
+============================================================
+
+2. 로깅
+
+============================================================
+
+logging.basicConfig(
+level=logging.INFO,
+format="%(asctime)s | %(levelname)s | %(message)s",
+handlers=[logging.StreamHandler(sys.stdout)]
+)
+
+logger = logging.getLogger("stock-worker")
+
+def log(message):
+logger.info(message)
+
+class FatalAPIError(RuntimeError):
+pass
+
+def clean_error(error, secret=None):
+
+message = str(error)
+
+if secret:
+    message = message.replace(secret, "***")
+
+    try:
+        message = message.replace(unquote(secret), "***")
+    except Exception:
+        pass
+
+return message[:1000]
+
+============================================================
+
+3. HTTP 세션 및 인증키
+
+============================================================
+
+SESSION = requests.Session()
+
+SESSION.headers.update({
+"User-Agent": "KoreaStockScreener/5.0",
+"Accept": "application/json",
+})
+
+def normalize_service_key(key):
+
+key = str(key or "").strip()
+
+if not key:
+    return ""
+
+return unquote(key)
+
+def request_response(url, params=None, secret=None):
+
+if not url:
+    raise RuntimeError("API URL이 없습니다.")
+
+last_error = None
+
+for attempt in range(MAX_RETRIES):
+
+    try:
+
+        response = SESSION.get(
+            url,
+            params=params,
+            timeout=REQUEST_TIMEOUT
+        )
+
+        if response.status_code in (401, 403):
+            raise FatalAPIError(
+                f"API 인증 실패: HTTP {response.status_code}"
+            )
+
+        if response.status_code == 429:
+
+            time.sleep(2 ** attempt)
+            continue
+
+        response.raise_for_status()
+
+        return response
+
+    except FatalAPIError:
+        raise
+
+    except requests.RequestException as error:
+
+        last_error = error
+
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(2 ** attempt)
+
+raise RuntimeError(
+    "HTTP 요청 실패: "
+    + clean_error(last_error, secret)
+)
+
+def request_json(url, params=None, secret=None):
+
+response = request_response(
+    url,
+    params,
+    secret
+)
+
+try:
+
+    data = response.json()
+
+except ValueError as error:
+
+    raise RuntimeError(
+        "JSON 응답 오류: " + response.text[:500]
+    ) from error
+
+if not isinstance(data, dict):
+    raise RuntimeError("API 응답이 JSON 객체가 아닙니다.")
+
+return data
+
+============================================================
+
+4. 데이터 정규화
+
+============================================================
+
+def normalize_stock_code(value):
+
+if value is None or pd.isna(value):
+    return None
+
+raw = str(value).strip()
+raw = re.sub(r"\.0$", "", raw)
+raw = re.sub(r"\s+", "", raw)
+
+if not re.fullmatch(r"\d{1,6}", raw):
+    return None
+
+return raw.zfill(6)
+
+def normalize_corp_code(value):
+
+if value is None or pd.isna(value):
+    return None
+
+raw = re.sub(r"[^0-9]", "", str(value).strip())
+
+return raw if re.fullmatch(r"\d{8}", raw) else None
+
+def normalize_market(value):
+
+if value is None or pd.isna(value):
+    return "UNKNOWN"
+
+raw = str(value).strip().upper()
+raw = re.sub(r"[\s_-]+", "", raw)
+
+mapping = {
+    "KOSPI": "KOSPI",
+    "코스피": "KOSPI",
+    "유가증권": "KOSPI",
+    "유가증권시장": "KOSPI",
+    "KOSDAQ": "KOSDAQ",
+    "코스닥": "KOSDAQ",
+    "코스닥시장": "KOSDAQ",
+    "KONEX": "KONEX",
+    "코넥스": "KONEX",
+    "코넥스시장": "KONEX",
 }
 
-h1 {
-    font-weight: 800;
-}
+return mapping.get(raw, "UNKNOWN")
 
-.stDataFrame {
-    width: 100%;
-}
-</style>
-""", unsafe_allow_html=True)
+def parse_amount(value):
 
+if value is None or pd.isna(value):
+    return None
 
-# =========================================================
-# 3. 공통 데이터 처리 함수
-# =========================================================
+raw = str(value).strip()
 
-def empty_df():
-    return pd.DataFrame()
+if raw in ("", "-", "nan", "None", "null"):
+    return None
 
+raw = raw.replace(",", "")
+
+negative = raw.startswith("(") and raw.endswith(")")
+
+if negative:
+    raw = raw[1:-1]
+
+try:
+
+    amount = float(raw)
+
+    return -amount if negative else amount
+
+except (ValueError, TypeError):
+    return None
+
+============================================================
+
+5. CSV 저장
+
+============================================================
+
+def save_records(records, path):
+
+if records is None:
+    return
+
+if isinstance(records, pd.DataFrame):
+    df = records.copy()
+else:
+    df = pd.DataFrame(records)
+
+path = Path(path)
+path.parent.mkdir(parents=True, exist_ok=True)
+
+temporary = path.with_suffix(path.suffix + ".tmp")
+
+df.to_csv(
+    temporary,
+    index=False,
+    encoding="utf-8-sig"
+)
+
+temporary.replace(path)
 
 def read_csv_safe(path):
 
-    if not path.exists():
-        return empty_df()
+path = Path(path)
 
-    for encoding in ["utf-8-sig", "utf-8", "cp949"]:
+if not path.exists():
+    return pd.DataFrame()
+
+try:
+
+    return pd.read_csv(
+        path,
+        dtype=str,
+        encoding="utf-8-sig"
+    )
+
+except Exception as error:
+
+    log(
+        f"CSV 읽기 실패 {path.name}: "
+        + clean_error(error)
+    )
+
+    return pd.DataFrame()
+
+============================================================
+
+6. 체크포인트
+
+============================================================
+
+def safe_token(value):
+
+return re.sub(
+    r"[^A-Za-z0-9_-]",
+    "",
+    str(value)
+)
+
+def part_path(mode, year, code, report=""):
+
+return PART_DIR / (
+    f"{safe_token(mode)}_"
+    f"{safe_token(year)}_"
+    f"{safe_token(report)}_"
+    f"{safe_token(code)}.csv"
+)
+
+def checkpoint_path(mode, year, code, report=""):
+
+return CHECKPOINT_DIR / (
+    f"{safe_token(mode)}_"
+    f"{safe_token(year)}_"
+    f"{safe_token(report)}_"
+    f"{safe_token(code)}.json"
+)
+
+def is_completed(mode, year, code, report=""):
+
+path = checkpoint_path(mode, year, code, report)
+
+if not path.exists():
+    return False
+
+try:
+
+    data = json.loads(
+        path.read_text(encoding="utf-8")
+    )
+
+    return data.get("status") == "completed"
+
+except Exception:
+    return False
+
+def save_checkpoint(
+mode,
+year,
+code,
+report="",
+status="completed"
+):
+
+path = checkpoint_path(mode, year, code, report)
+
+temporary = path.with_suffix(".tmp")
+
+temporary.write_text(
+    json.dumps({
+        "mode": mode,
+        "year": str(year),
+        "report": str(report),
+        "code": str(code),
+        "status": status,
+        "updated_at": time.time(),
+    }, ensure_ascii=False, indent=2),
+    encoding="utf-8"
+)
+
+temporary.replace(path)
+
+============================================================
+
+7. 오류 기록
+
+============================================================
+
+def save_error(mode, year, code, error, report=""):
+
+path = RESULT_DIR / "errors.csv"
+
+record = {
+    "mode": mode,
+    "year": str(year),
+    "report": str(report),
+    "stock_code": str(code),
+    "error": clean_error(error, DART_API_KEY),
+    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+}
+
+old = read_csv_safe(path)
+
+df = pd.concat(
+    [old, pd.DataFrame([record])],
+    ignore_index=True
+)
+
+save_records(df, path)
+
+============================================================
+
+8. KRX 응답 처리
+
+============================================================
+
+def extract_krx_items(data):
+
+body = data.get("response", data)
+
+if not isinstance(body, dict):
+    raise RuntimeError("KRX 응답 구조 오류")
+
+header = body.get("header", {})
+
+if isinstance(header, dict):
+
+    result_code = str(header.get("resultCode", "00"))
+
+    if result_code not in ("00", "0", "200"):
+
+        raise RuntimeError(
+            f"KRX API 오류 [{result_code}]: "
+            + str(header.get("resultMsg", ""))
+        )
+
+response_body = body.get("body", {})
+
+if not isinstance(response_body, dict):
+    raise RuntimeError("KRX body 형식 오류")
+
+items = response_body.get("items", [])
+
+if isinstance(items, dict):
+    items = items.get("item", [])
+
+if isinstance(items, dict):
+    items = [items]
+
+if items is None:
+    items = []
+
+if not isinstance(items, list):
+    raise RuntimeError("KRX items 형식 오류")
+
+return items, response_body
+
+============================================================
+
+9. KRX 페이지 수집
+
+============================================================
+
+def fetch_krx_pages(bas_dt):
+
+if not KRX_KEY:
+    raise FatalAPIError("KRX_API_KEY가 없습니다.")
+
+service_key = normalize_service_key(KRX_KEY)
+
+rows = []
+page = 1
+page_size = 1000
+
+while True:
+
+    params = {
+        "serviceKey": service_key,
+        "basDt": bas_dt,
+        "pageNo": page,
+        "numOfRows": page_size,
+        "resultType": "JSON",
+    }
+
+    data = request_json(
+        KRX_API_URL,
+        params,
+        KRX_KEY
+    )
+
+    items, body = extract_krx_items(data)
+
+    if not items:
+        break
+
+    rows.extend(items)
+
+    total_count = body.get("totalCount")
+
+    if total_count is not None:
 
         try:
-            return pd.read_csv(
-                path,
-                encoding=encoding,
-                low_memory=False
-            )
-        except Exception:
+
+            if len(rows) >= int(total_count):
+                break
+
+        except (ValueError, TypeError):
+            pass
+
+    if len(items) < page_size:
+        break
+
+    page += 1
+
+    time.sleep(REQUEST_INTERVAL)
+
+return rows
+
+============================================================
+
+10. KRX 전체 상장종목 수집
+
+============================================================
+
+def get_krx_stocks():
+
+log("금융위원회 KRX 상장종목 수집 시작")
+
+selected_rows = None
+selected_date = None
+last_error = None
+
+for offset in range(30):
+
+    bas_dt = (
+        date.today() - timedelta(days=offset)
+    ).strftime("%Y%m%d")
+
+    try:
+
+        log(f"KRX 기준일 조회: {bas_dt}")
+
+        rows = fetch_krx_pages(bas_dt)
+
+        if not rows:
             continue
 
-    return empty_df()
+        df = pd.DataFrame(rows)
 
+        required = [
+            "srtnCd",
+            "itmsNm",
+            "mrktCtg",
+        ]
 
-def read_json_safe(path):
+        if not all(col in df.columns for col in required):
 
-    if not path.exists():
-        return {}
+            raise RuntimeError(
+                "KRX 필드 누락: "
+                + str(list(df.columns))
+            )
 
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        selected_rows = df
+        selected_date = bas_dt
 
-        return data if isinstance(data, dict) else {}
+        break
 
-    except Exception:
-        return {}
+    except FatalAPIError:
+        raise
 
+    except Exception as error:
 
-def to_number(series):
+        last_error = error
 
-    return pd.to_numeric(
-        series.astype(str)
-        .str.replace(",", "", regex=False)
-        .str.replace("%", "", regex=False)
+        log(
+            f"KRX 조회 실패 {bas_dt}: "
+            + clean_error(error, KRX_KEY)
+        )
+
+if selected_rows is None:
+
+    raise RuntimeError(
+        "KRX 종목 조회 실패: "
+        + clean_error(last_error, KRX_KEY)
+    )
+
+df = selected_rows.copy()
+
+for col in (
+    "srtnCd",
+    "itmsNm",
+    "mrktCtg",
+    "crno",
+    "corpNm",
+    "isinCd",
+    "basDt",
+):
+
+    if col not in df.columns:
+        df[col] = ""
+
+    df[col] = (
+        df[col]
+        .fillna("")
+        .astype(str)
         .str.strip()
-        .replace({
-            "": np.nan,
-            "-": np.nan,
-            "None": np.nan,
-            "nan": np.nan,
-            "NaN": np.nan
-        }),
-        errors="coerce"
-    ).replace([np.inf, -np.inf], np.nan)
+    )
 
+df["srtnCd"] = df["srtnCd"].apply(normalize_stock_code)
 
-def clean_code(value):
+df = df[
+    df["srtnCd"].notna()
+    & df["itmsNm"].ne("")
+].copy()
 
-    if pd.isna(value):
-        return ""
+if df.empty:
+    raise RuntimeError("유효한 KRX 종목이 없습니다.")
 
-    value = str(value).strip()
+df["itmsNm"] = (
+    df["itmsNm"]
+    .str.replace(r"\s+", " ", regex=True)
+    .str.strip()
+)
 
-    value = re.sub(r"\.0$", "", value)
+df["crno"] = (
+    df["crno"]
+    .str.replace(r"\.0$", "", regex=True)
+    .str.replace(r"[^0-9]", "", regex=True)
+)
 
-    if value in ("", "nan", "None"):
-        return ""
+df["crno_valid"] = df["crno"].str.fullmatch(
+    r"\d{13}",
+    na=False
+)
 
-    if value.isdigit():
-        return value.zfill(6)
+df["market_raw"] = df["mrktCtg"]
 
-    return value
+df["mrktCtg"] = df["market_raw"].apply(normalize_market)
 
+df["krx_bas_dt"] = selected_date
 
-def safe_growth(current, previous):
+duplicates = df[
+    df.duplicated("srtnCd", keep=False)
+].copy()
 
-    if pd.isna(current) or pd.isna(previous):
-        return np.nan
+save_records(
+    duplicates,
+    RESULT_DIR / "krx_duplicates.csv"
+)
 
-    if previous == 0:
-        return np.nan
+market_counts = (
+    df.groupby("srtnCd")["mrktCtg"].nunique()
+)
 
-    return (
-        current / abs(previous) - 1
-    ) * 100
+conflict_codes = market_counts[
+    market_counts > 1
+].index
 
+conflicts = df[
+    df["srtnCd"].isin(conflict_codes)
+].copy()
 
-def format_time(value):
+save_records(
+    conflicts,
+    RESULT_DIR / "krx_market_conflicts.csv"
+)
 
-    if not value:
-        return "-"
+df["_crno_priority"] = (~df["crno_valid"]).astype(int)
+
+df["_market_priority"] = (
+    df["mrktCtg"]
+    .map({
+        "KOSPI": 1,
+        "KOSDAQ": 2,
+        "KONEX": 3,
+        "UNKNOWN": 9,
+    })
+    .fillna(9)
+)
+
+df = (
+    df.sort_values([
+        "_crno_priority",
+        "_market_priority",
+        "itmsNm",
+    ])
+    .drop_duplicates("srtnCd", keep="first")
+    .drop(columns=[
+        "_crno_priority",
+        "_market_priority",
+    ])
+    .reset_index(drop=True)
+)
+
+save_records(
+    df,
+    RESULT_DIR / "krx_stocks.csv"
+)
+
+log(f"KRX 수집 완료: {len(df):,}개")
+
+log(
+    "시장별 종목: "
+    + str(df["mrktCtg"].value_counts().to_dict())
+)
+
+return df
+
+============================================================
+
+11. DART 기업코드 수집
+
+============================================================
+
+def get_dart_corp_codes(force_refresh=False):
+
+if not DART_API_KEY:
+    raise FatalAPIError("DART_API_KEY가 없습니다.")
+
+cache_path = RESULT_DIR / "dart_corp_codes.csv"
+
+if not force_refresh and cache_path.exists():
+
+    cached = read_csv_safe(cache_path)
+
+    required = {
+        "corp_code",
+        "corp_name",
+        "stock_code",
+        "modify_date",
+    }
+
+    if required.issubset(cached.columns) and not cached.empty:
+
+        log(f"DART 캐시 사용: {len(cached):,}개")
+
+        return cached
+
+url = DART_API_URL.rstrip("/") + "/corpCode.xml"
+
+log("DART 기업코드 ZIP 다운로드")
+
+response = request_response(
+    url,
+    {"crtfc_key": DART_API_KEY},
+    DART_API_KEY
+)
+
+content = response.content
+
+if not zipfile.is_zipfile(BytesIO(content)):
 
     try:
-        return datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")
-        ).strftime("%Y-%m-%d %H:%M")
 
-    except Exception:
-        return str(value)
+        root = ET.fromstring(content)
 
+        raise FatalAPIError(
+            f"DART 오류 [{root.findtext('status', '')}]: "
+            f"{root.findtext('message', '')}"
+        )
 
-def safe_sort(df, column, ascending=False):
+    except ET.ParseError as error:
 
-    if df.empty or column not in df.columns:
-        return df.copy()
+        raise RuntimeError(
+            "DART 응답이 ZIP 파일이 아닙니다."
+        ) from error
 
-    result = df.copy()
-    result[column] = to_number(result[column])
+records = []
 
-    return result.sort_values(
-        column,
-        ascending=ascending,
-        na_position="last"
+with zipfile.ZipFile(BytesIO(content)) as archive:
+
+    xml_files = [
+        name for name in archive.namelist()
+        if name.lower().endswith(".xml")
+    ]
+
+    if not xml_files:
+        raise RuntimeError("DART ZIP 내부 XML 파일이 없습니다.")
+
+    root = ET.fromstring(
+        archive.read(xml_files[0])
     )
 
+for item in root.findall("list"):
 
-def load_data():
-
-    return (
-        read_csv_safe(ANNUAL_FILE),
-        read_csv_safe(QUARTERLY_FILE),
-        read_json_safe(INFO_FILE),
-        read_csv_safe(ERROR_FILE),
-        read_csv_safe(QUARTERLY_ERROR_FILE)
+    corp_code = normalize_corp_code(
+        item.findtext("corp_code")
     )
 
+    if not corp_code:
+        continue
 
-# =========================================================
-# 4. 연간 재무 데이터 정규화
-# =========================================================
-
-def normalize_annual(df):
-
-    if df.empty:
-        return empty_df()
-
-    df = df.copy()
-
-    required = ["종목코드"]
-
-    if any(c not in df.columns for c in required):
-        return empty_df()
-
-    df["종목코드"] = df["종목코드"].apply(clean_code)
-
-    df = df[df["종목코드"] != ""]
-
-    metric_pattern = re.compile(
-        r"^(\d{4})\s+(매출|영업이익)\(억원\)$"
+    stock_code = normalize_stock_code(
+        item.findtext("stock_code")
     )
 
-    metric_map = {}
+    records.append({
+        "corp_code": corp_code,
+        "corp_name": (item.findtext("corp_name") or "").strip(),
+        "stock_code": stock_code,
+        "modify_date": (item.findtext("modify_date") or "").strip(),
+    })
 
-    for col in df.columns:
+if not records:
+    raise RuntimeError("DART 기업코드 데이터가 없습니다.")
 
-        match = metric_pattern.match(str(col))
+df = pd.DataFrame(records)
 
-        if match:
-            year = int(match.group(1))
-            metric = match.group(2)
+save_records(df, cache_path)
 
-            metric_map.setdefault(year, {})[metric] = col
+log(f"DART 기업코드 수집 완료: {len(df):,}개")
 
-    records = []
+return df
 
-    for _, row in df.iterrows():
+============================================================
 
-        for year, columns in metric_map.items():
+12. KRX - DART 기업코드 매칭
 
-            sales_col = columns.get("매출")
-            profit_col = columns.get("영업이익")
+============================================================
 
-            sales = (
-                row.get(sales_col)
-                if sales_col else np.nan
+def merge_dart_codes(stocks, force_refresh=False):
+
+log("KRX - DART 기업코드 매칭 시작")
+
+dart = get_dart_corp_codes(force_refresh)
+
+dart["stock_code"] = dart["stock_code"].apply(
+    normalize_stock_code
+)
+
+dart["corp_code"] = dart["corp_code"].apply(
+    normalize_corp_code
+)
+
+dart = dart[
+    dart["stock_code"].notna()
+    & dart["corp_code"].notna()
+].copy()
+
+duplicates = dart[
+    dart.duplicated("stock_code", keep=False)
+].copy()
+
+save_records(
+    duplicates,
+    RESULT_DIR / "dart_duplicates.csv"
+)
+
+dart = (
+    dart.sort_values(
+        ["stock_code", "modify_date", "corp_code"],
+        ascending=[True, False, True]
+    )
+    .drop_duplicates("stock_code", keep="first")
+)
+
+stocks = stocks.copy()
+
+stocks["srtnCd"] = stocks["srtnCd"].apply(
+    normalize_stock_code
+)
+
+stocks = stocks[stocks["srtnCd"].notna()].copy()
+
+stocks = stocks.drop(
+    columns=[
+        col for col in ("corp_code", "corp_name", "dart_linked")
+        if col in stocks.columns
+    ]
+)
+
+merged = stocks.merge(
+    dart[["stock_code", "corp_code", "corp_name"]],
+    left_on="srtnCd",
+    right_on="stock_code",
+    how="left",
+    validate="many_to_one"
+)
+
+merged.drop(columns=["stock_code"], inplace=True)
+
+merged["dart_linked"] = (
+    merged["corp_code"].notna()
+    & merged["corp_code"].ne("")
+)
+
+failed = merged[~merged["dart_linked"]].copy()
+
+save_records(
+    failed,
+    RESULT_DIR / "dart_link_errors.csv"
+)
+
+save_records(
+    merged,
+    RESULT_DIR / "krx_stocks.csv"
+)
+
+linked = int(merged["dart_linked"].sum())
+
+log(f"전체 종목: {len(merged):,}")
+log(f"DART 연결 성공: {linked:,}")
+log(f"DART 연결 실패: {len(merged) - linked:,}")
+
+if len(merged):
+    log(f"연결률: {linked / len(merged) * 100:.2f}%")
+
+return merged
+
+============================================================
+
+13. DART 재무 API
+
+============================================================
+
+def fetch_dart_financial(stock, year, reprt_code, fs_div):
+
+corp_code = normalize_corp_code(stock.get("corp_code"))
+
+if not corp_code:
+    return []
+
+url = DART_API_URL.rstrip("/") + "/fnlttSinglAcntAll.json"
+
+params = {
+    "crtfc_key": DART_API_KEY,
+    "corp_code": corp_code,
+    "bsns_year": str(year),
+    "reprt_code": str(reprt_code),
+    "fs_div": fs_div,
+}
+
+data = request_json(
+    url,
+    params,
+    DART_API_KEY
+)
+
+status = str(data.get("status", ""))
+
+if status == "013":
+    return []
+
+if status != "000":
+
+    if status in ("010", "011", "012"):
+        raise FatalAPIError(
+            f"DART 인증/사용제한 오류 [{status}]: "
+            + str(data.get("message", ""))
+        )
+
+    raise RuntimeError(
+        f"DART 재무 API 오류 [{status}]: "
+        + str(data.get("message", ""))
+    )
+
+items = data.get("list", [])
+
+if not isinstance(items, list):
+    raise RuntimeError("DART list 응답 형식 오류")
+
+return items
+
+============================================================
+
+14. 연결재무제표 우선 / 별도재무제표 대체
+
+============================================================
+
+def fetch_financial_with_fallback(stock, year, reprt_code):
+
+cfs = fetch_dart_financial(
+    stock,
+    year,
+    reprt_code,
+    "CFS"
+)
+
+if cfs:
+    return cfs, "CFS"
+
+ofs = fetch_dart_financial(
+    stock,
+    year,
+    reprt_code,
+    "OFS"
+)
+
+if ofs:
+    return ofs, "OFS"
+
+return [], None
+
+============================================================
+
+15. 재무 계정 표준화
+
+============================================================
+
+def identify_metric(item):
+
+account_id = str(item.get("account_id", "")).strip()
+account_name = str(item.get("account_nm", "")).strip()
+
+for metric, ids in METRIC_ACCOUNT_IDS.items():
+
+    if account_id in ids:
+        return metric, 1
+
+for metric, names in METRIC_NAMES.items():
+
+    if account_name in names:
+        return metric, 2
+
+return None, 99
+
+============================================================
+
+16. 재무 데이터 추출
+
+============================================================
+
+def extract_financial_records(
+stock,
+year,
+quarter,
+reprt_code,
+items,
+fs_div
+):
+
+candidates = {
+    "revenue": [],
+    "operating_profit": [],
+}
+
+for item in items:
+
+    if str(item.get("sj_div", "")).strip() not in ("IS", "CIS"):
+        continue
+
+    metric, priority = identify_metric(item)
+
+    if metric is None:
+        continue
+
+    amount = parse_amount(item.get("thstrm_amount"))
+
+    if amount is None:
+        continue
+
+    candidates[metric].append({
+        "priority": priority,
+        "account_id": str(item.get("account_id", "")),
+        "account_name": str(item.get("account_nm", "")),
+        "amount": amount,
+        "currency": str(item.get("currency", "KRW")),
+        "thstrm_nm": str(item.get("thstrm_nm", "")),
+        "frmtrm_nm": str(item.get("frmtrm_nm", "")),
+    })
+
+output = []
+
+for metric, rows in candidates.items():
+
+    if not rows:
+        continue
+
+    rows.sort(
+        key=lambda x: (
+            x["priority"],
+            x["account_id"],
+            x["account_name"],
+        )
+    )
+
+    selected = rows[0]
+    amount = selected["amount"]
+
+    output.append({
+        "종목코드": stock["srtnCd"],
+        "종목명": stock["itmsNm"],
+        "시장": stock["mrktCtg"],
+        "corp_code": stock["corp_code"],
+        "재무제표": fs_div,
+        "연도": int(year),
+        "분기": quarter,
+        "항목": metric,
+        "계정명": selected["account_name"],
+        "계정ID": selected["account_id"],
+        "원본금액": amount,
+        "금액(억원)": amount / AMOUNT_DIVISOR,
+        "통화": selected["currency"],
+        "보고서코드": reprt_code,
+        "당기명": selected["thstrm_nm"],
+        "전기명": selected["frmtrm_nm"],
+        "데이터구분": "누적" if quarter else "연간",
+    })
+
+return output
+
+============================================================
+
+17. 종목별 재무정보 수집
+
+============================================================
+
+def collect_one_report(
+stock,
+year,
+report_key,
+reprt_code,
+mode,
+resume
+):
+
+code = stock["srtnCd"]
+
+output_path = part_path(
+    mode,
+    year,
+    code,
+    report_key
+)
+
+if resume and is_completed(mode, year, code, report_key):
+
+    if output_path.exists():
+
+        return read_csv_safe(
+            output_path
+        ).to_dict("records")
+
+    log(f"저장 파일 누락, 재수집: {code} {report_key}")
+
+items, fs_div = fetch_financial_with_fallback(
+    stock,
+    year,
+    reprt_code
+)
+
+records = extract_financial_records(
+    stock,
+    year,
+    None if mode == "annual" else report_key,
+    reprt_code,
+    items,
+    fs_div
+)
+
+save_records(records, output_path)
+
+save_checkpoint(
+    mode,
+    year,
+    code,
+    report_key,
+    "completed"
+)
+
+return records
+
+============================================================
+
+18. 시장 필터
+
+============================================================
+
+def filter_market(stocks, market):
+
+if market == "ALL":
+    return stocks.copy()
+
+return stocks[
+    stocks["mrktCtg"] == market
+].copy()
+
+def get_linked_stocks(stocks, market):
+
+stocks = filter_market(stocks, market)
+
+if "dart_linked" in stocks.columns:
+
+    linked = (
+        stocks["dart_linked"]
+        .astype(str)
+        .str.lower()
+        .isin(["true", "1"])
+    )
+
+    stocks = stocks[linked].copy()
+
+else:
+
+    stocks = stocks[
+        stocks["corp_code"].notna()
+    ].copy()
+
+return stocks
+
+============================================================
+
+19. 연간 데이터 수집
+
+============================================================
+
+def run_annual(stocks, end_year, market, resume):
+
+stocks = get_linked_stocks(stocks, market)
+
+start_year = end_year - 4
+
+log(f"연간 수집 대상: {len(stocks):,}개")
+
+for year in range(start_year, end_year + 1):
+
+    log(f"연간 수집 시작: {year}")
+
+    success = 0
+    failure = 0
+
+    for index, (_, stock) in enumerate(
+        stocks.iterrows(),
+        start=1
+    ):
+
+        try:
+
+            collect_one_report(
+                stock,
+                year,
+                "ANNUAL",
+                REPORT_CODES[4],
+                "annual",
+                resume
             )
 
-            profit = (
-                row.get(profit_col)
-                if profit_col else np.nan
+            success += 1
+
+        except FatalAPIError:
+            raise
+
+        except Exception as error:
+
+            failure += 1
+
+            log(
+                f"연간 실패 {stock['srtnCd']}: "
+                + clean_error(error, DART_API_KEY)
             )
 
-            records.append({
-                "종목명": row.get("종목명", ""),
-                "종목코드": row["종목코드"],
-                "시장": row.get("시장", ""),
-                "재무제표": row.get("재무제표", ""),
-                "연도": year,
-                "매출(억원)": pd.to_numeric(
-                    sales, errors="coerce"
-                ),
-                "영업이익(억원)": pd.to_numeric(
-                    profit, errors="coerce"
+            save_error(
+                "annual",
+                year,
+                stock["srtnCd"],
+                error,
+                "ANNUAL"
+            )
+
+        if index % 100 == 0:
+            log(f"{year}: {index:,}/{len(stocks):,}")
+
+        time.sleep(REQUEST_INTERVAL)
+
+    log(
+        f"{year} 완료: 성공 {success:,}, 실패 {failure:,}"
+    )
+
+log("연간 재무정보 수집 완료")
+
+============================================================
+
+20. 분기 누적 데이터 수집
+
+============================================================
+
+def run_quarterly(stocks, years, market, resume):
+
+stocks = get_linked_stocks(stocks, market)
+
+log(f"분기 수집 대상: {len(stocks):,}개")
+
+reports = [
+    ("Q1", REPORT_CODES[1]),
+    ("Q2", REPORT_CODES[2]),
+    ("Q3", REPORT_CODES[3]),
+    ("Q4", REPORT_CODES[4]),
+]
+
+for year in years:
+
+    for quarter, reprt_code in reports:
+
+        log(f"분기 누적 수집 시작: {year} {quarter}")
+
+        success = 0
+        failure = 0
+
+        for index, (_, stock) in enumerate(
+            stocks.iterrows(),
+            start=1
+        ):
+
+            try:
+
+                collect_one_report(
+                    stock,
+                    year,
+                    quarter,
+                    reprt_code,
+                    "quarterly",
+                    resume
                 )
-            })
 
-    result = pd.DataFrame(records)
+                success += 1
 
-    if result.empty:
-        return empty_df()
+            except FatalAPIError:
+                raise
 
-    result = result.drop_duplicates(
-        subset=["종목코드", "연도", "재무제표"],
-        keep="last"
-    )
+            except Exception as error:
 
-    return result.sort_values(
-        ["종목코드", "연도"]
-    ).reset_index(drop=True)
+                failure += 1
 
+                log(
+                    f"분기 실패 {stock['srtnCd']} "
+                    f"{year} {quarter}: "
+                    + clean_error(error, DART_API_KEY)
+                )
 
-# =========================================================
-# 5. 연간 성장률 계산
-# =========================================================
+                save_error(
+                    "quarterly",
+                    year,
+                    stock["srtnCd"],
+                    error,
+                    quarter
+                )
 
-def calculate_annual_growth(df):
+            if index % 100 == 0:
+                log(f"{year} {quarter}: {index:,}/{len(stocks):,}")
 
-    if df.empty:
-        return empty_df()
+            time.sleep(REQUEST_INTERVAL)
 
-    df = df.copy()
+        log(
+            f"{year} {quarter} 완료: "
+            f"성공 {success:,}, 실패 {failure:,}"
+        )
 
-    df = df.sort_values(
-        ["종목코드", "연도"]
-    )
+log("분기 누적 수집 완료")
 
-    grouped = df.groupby("종목코드", sort=False)
+============================================================
 
-    df["매출 증가율(%)"] = grouped[
-        "매출(억원)"
-    ].transform(
-        lambda x: x.pct_change(fill_method=None) * 100
-    )
+21. 수집 파트 통합
 
-    df["영업이익 증가율(%)"] = grouped[
-        "영업이익(억원)"
-    ].transform(
-        lambda x: x.pct_change(fill_method=None) * 100
-    )
+============================================================
+
+def collect_part_files(mode):
+
+files = sorted(PART_DIR.glob(f"{mode}_*.csv"))
+
+frames = []
+
+for path in files:
+
+    try:
+
+        df = pd.read_csv(
+            path,
+            encoding="utf-8-sig"
+        )
+
+        if not df.empty:
+            frames.append(df)
+
+    except Exception as error:
+
+        log(
+            f"파트 파일 읽기 실패 {path.name}: "
+            + clean_error(error)
+        )
+
+if not frames:
+    return pd.DataFrame()
+
+return pd.concat(frames, ignore_index=True)
+
+============================================================
+
+22. 연간 결과 통합
+
+============================================================
+
+def build_annual_results():
+
+df = collect_part_files("annual")
+
+if df.empty:
+
+    log("연간 재무 데이터가 없습니다.")
 
     return df
 
+df["연도"] = pd.to_numeric(
+    df["연도"],
+    errors="coerce"
+)
 
-# =========================================================
-# 6. 종목별 연간 1행 요약
-# =========================================================
+df["원본금액"] = pd.to_numeric(
+    df["원본금액"],
+    errors="coerce"
+)
 
-def summarize_annual(df):
+df["금액(억원)"] = df["원본금액"] / AMOUNT_DIVISOR
 
-    if df.empty:
-        return empty_df()
-
-    records = []
-
-    for code, group in df.groupby("종목코드"):
-
-        group = group.sort_values("연도")
-
-        latest = group.iloc[-1]
-
-        record = {
-            "종목명": latest["종목명"],
-            "종목코드": code,
-            "시장": latest["시장"],
-            "최근 연도": int(latest["연도"]),
-            "최근 매출(억원)": latest["매출(억원)"],
-            "최근 영업이익(억원)": latest["영업이익(억원)"],
-            "최근 매출 증가율(%)": latest["매출 증가율(%)"],
-            "최근 영업이익 증가율(%)": latest["영업이익 증가율(%)"]
-        }
-
-        for _, row in group.tail(5).iterrows():
-
-            year = int(row["연도"])
-
-            record[f"{year} 매출"] = row["매출(억원)"]
-            record[f"{year} 영업이익"] = row["영업이익(억원)"]
-
-        valid = group.dropna(
-            subset=["매출(억원)", "영업이익(억원)"]
-        )
-
-        last3 = valid.tail(3)
-
-        record["3년 연속 매출 증가"] = (
-            len(last3) == 3
-            and last3["매출(억원)"].gt(0).all()
-            and last3["매출(억원)"].is_monotonic_increasing
-            and last3["매출(억원)"].is_unique
-        )
-
-        record["최근 3년 영업이익 흑자"] = (
-            len(last3) == 3
-            and last3["영업이익(억원)"].gt(0).all()
-        )
-
-        if len(last3) == 3:
-            record["3년 누적 매출 증가율(%)"] = safe_growth(
-                last3.iloc[-1]["매출(억원)"],
-                last3.iloc[0]["매출(억원)"]
-            )
-        else:
-            record["3년 누적 매출 증가율(%)"] = np.nan
-
-        records.append(record)
-
-    result = pd.DataFrame(records)
-
-    return result.sort_values(
-        "최근 매출(억원)",
-        ascending=False,
-        na_position="last"
-    ).reset_index(drop=True)
-
-
-# =========================================================
-# 7. 분기 데이터 정규화
-# =========================================================
-
-def normalize_quarterly(df):
-
-    if df.empty:
-        return empty_df()
-
-    df = df.copy()
-
-    required = [
+df = df.drop_duplicates(
+    subset=[
         "종목코드",
         "연도",
-        "분기",
-        "매출(억원)",
-        "영업이익(억원)"
-    ]
+        "재무제표",
+        "항목",
+    ],
+    keep="last"
+)
 
-    if any(c not in df.columns for c in required):
-        return empty_df()
+df = df.sort_values(
+    ["종목코드", "연도", "항목"]
+).reset_index(drop=True)
 
-    if "종목명" not in df.columns:
-        df["종목명"] = ""
-
-    if "시장" not in df.columns:
-        df["시장"] = ""
-
-    df["종목코드"] = df["종목코드"].apply(clean_code)
-
-    for col in [
-        "연도",
-        "분기",
-        "매출(억원)",
-        "영업이익(억원)"
-    ]:
-        df[col] = to_number(df[col])
-
-    df = df.dropna(
-        subset=[
-            "연도",
-            "분기",
-            "매출(억원)",
-            "영업이익(억원)"
-        ]
-    )
-
-    df["연도"] = df["연도"].astype(int)
-    df["분기"] = df["분기"].astype(int)
-
-    df = df[
-        df["분기"].between(1, 4)
-        & (df["종목코드"] != "")
-    ]
-
-    df = df.sort_values(
-        ["종목코드", "연도", "분기"]
-    )
-
-    df = df.drop_duplicates(
-        subset=["종목코드", "연도", "분기"],
-        keep="last"
-    )
-
-    previous = df[
-        [
-            "종목코드",
-            "연도",
-            "분기",
-            "매출(억원)",
-            "영업이익(억원)"
-        ]
-    ].copy()
-
-    previous["연도"] += 1
-
-    previous = previous.rename(columns={
-        "매출(억원)": "전년 동기 매출(억원)",
-        "영업이익(억원)": "전년 동기 영업이익(억원)"
-    })
-
-    df = df.merge(
-        previous,
-        on=["종목코드", "연도", "분기"],
-        how="left",
-        validate="one_to_one"
-    )
-
-    df["매출 증가율(%)"] = [
-        safe_growth(a, b)
-        for a, b in zip(
-            df["매출(억원)"],
-            df["전년 동기 매출(억원)"]
-        )
-    ]
-
-    df["영업이익 증가율(%)"] = [
-        safe_growth(a, b)
-        for a, b in zip(
-            df["영업이익(억원)"],
-            df["전년 동기 영업이익(억원)"]
-        )
-    ]
-
-    df["기간"] = (
-        df["연도"].astype(str)
-        + "년 "
-        + df["분기"].astype(str)
-        + "분기"
-    )
-
-    return df.reset_index(drop=True)
-
-
-# =========================================================
-# 8. 분기 종목별 최신 데이터
-# =========================================================
-
-def summarize_quarterly(df):
-
-    if df.empty:
-        return empty_df()
-
-    latest = (
-        df.sort_values(["연도", "분기"])
-        .groupby("종목코드", as_index=False)
-        .tail(1)
-        .copy()
-    )
-
-    return latest.reset_index(drop=True)
-
-
-# =========================================================
-# 9. 필터 함수
-# =========================================================
-
-def apply_filter(
+save_records(
     df,
-    search_name="",
-    market="전체"
-):
+    RESULT_DIR / "latest.csv"
+)
 
-    if df.empty:
-        return df.copy()
+log(f"연간 통합 완료: {len(df):,}행")
 
-    result = df.copy()
+return df
 
-    if search_name and "종목명" in result.columns:
+============================================================
 
-        result = result[
-            result["종목명"].astype(str).str.contains(
-                search_name,
-                case=False,
-                regex=False,
-                na=False
-            )
-        ]
+23. 누적 실적 -> 실제 분기 실적
 
-    if market != "전체" and "시장" in result.columns:
+============================================================
 
-        result = result[
-            result["시장"].astype(str) == market
-        ]
+def convert_cumulative_to_quarterly():
 
-    return result.reset_index(drop=True)
+log("실제 분기 실적 계산 시작")
 
+df = collect_part_files("quarterly")
 
-# =========================================================
-# 10. 성장 조건 분석
-# =========================================================
+if df.empty:
 
-def analyze_turnaround(annual):
+    log("분기 데이터가 없습니다.")
 
-    if annual.empty:
-        return empty_df()
+    return pd.DataFrame()
 
-    records = []
+df["연도"] = pd.to_numeric(
+    df["연도"],
+    errors="coerce"
+)
 
-    for code, group in annual.groupby("종목코드"):
+df["원본금액"] = pd.to_numeric(
+    df["원본금액"],
+    errors="coerce"
+)
 
-        group = group.sort_values("연도")
+df["분기번호"] = pd.to_numeric(
+    df["분기"]
+    .astype(str)
+    .str.extract(r"Q([1-4])")[0],
+    errors="coerce"
+)
 
-        group = group.dropna(
-            subset=["영업이익(억원)"]
-        )
+df = df.dropna(
+    subset=["연도", "분기번호", "원본금액"]
+).copy()
 
-        if len(group) < 2:
+df["분기번호"] = df["분기번호"].astype(int)
+
+keys = [
+    "종목코드",
+    "연도",
+    "재무제표",
+    "항목",
+]
+
+df = df.sort_values(keys + ["분기번호"])
+
+df = df.drop_duplicates(
+    subset=keys + ["분기번호"],
+    keep="last"
+)
+
+output = []
+
+for _, group in df.groupby(keys, dropna=False):
+
+    group = group.sort_values("분기번호")
+
+    values = {
+        int(row["분기번호"]): row
+        for _, row in group.iterrows()
+    }
+
+    previous = None
+
+    for quarter in range(1, 5):
+
+        current = values.get(quarter)
+
+        if current is None:
             continue
 
-        previous = group.iloc[-2]
-        current = group.iloc[-1]
+        current_amount = float(current["원본금액"])
 
-        if (
-            previous["영업이익(억원)"] < 0
-            and current["영업이익(억원)"] > 0
-        ):
+        if quarter == 1:
 
-            records.append({
-                "종목명": current["종목명"],
-                "종목코드": code,
-                "시장": current["시장"],
-                "전년 영업이익(억원)": previous["영업이익(억원)"],
-                "최근 영업이익(억원)": current["영업이익(억원)"],
-                "최근 연도": current["연도"]
-            })
-
-    return pd.DataFrame(records)
-
-
-def analyze_growth(annual_summary, quarterly_summary):
-
-    if annual_summary.empty:
-        return empty_df()
-
-    result = annual_summary.copy()
-
-    result["고성장 조건"] = (
-        (result["최근 매출 증가율(%)"] > 0)
-        & (result["최근 영업이익 증가율(%)"] > 0)
-    )
-
-    if not quarterly_summary.empty:
-
-        q = quarterly_summary[
-            [
-                "종목코드",
-                "매출 증가율(%)",
-                "영업이익 증가율(%)"
-            ]
-        ].rename(columns={
-            "매출 증가율(%)": "분기 매출 증가율(%)",
-            "영업이익 증가율(%)": "분기 영업이익 증가율(%)"
-        })
-
-        result = result.merge(
-            q,
-            on="종목코드",
-            how="left"
-        )
-
-    return result
-
-
-# =========================================================
-# 11. 화면 데이터 로딩
-# =========================================================
-
-st.title("📈 국내 주식 통합 재무 분석 시스템")
-
-st.caption(
-    "연간 재무 · 분기 재무 · 성장주 발굴 · 턴어라운드 · 종목 상세"
-)
-
-c1, c2 = st.columns(2)
-
-with c1:
-    st.link_button(
-        "🚀 GitHub Actions 검색 실행",
-        ACTIONS_URL,
-        use_container_width=True
-    )
-
-with c2:
-    if st.button(
-        "🔄 데이터 새로고침",
-        use_container_width=True
-    ):
-        st.rerun()
-
-
-raw_annual, raw_quarterly, info, errors, quarterly_errors = load_data()
-
-annual = calculate_annual_growth(
-    normalize_annual(raw_annual)
-)
-
-quarterly = normalize_quarterly(raw_quarterly)
-
-annual_summary = summarize_annual(annual)
-
-quarterly_summary = summarize_quarterly(quarterly)
-
-turnaround = analyze_turnaround(annual)
-
-growth = analyze_growth(
-    annual_summary,
-    quarterly_summary
-)
-
-
-# =========================================================
-# 12. 사이드바
-# =========================================================
-
-st.sidebar.header("🔎 검색 및 필터")
-
-search_name = st.sidebar.text_input(
-    "종목명",
-    placeholder="기업명 검색"
-)
-
-market = st.sidebar.selectbox(
-    "시장",
-    ["전체", "KOSPI", "KOSDAQ"]
-)
-
-st.sidebar.caption(
-    "모든 분석 화면에 공통 적용됩니다."
-)
-
-
-# =========================================================
-# 13. 데이터 수집 현황
-# =========================================================
-
-with st.expander("📡 데이터 수집 현황", expanded=False):
-
-    a, b, c, d = st.columns(4)
-
-    a.metric(
-        "연간 종목 수",
-        f"{annual['종목코드'].nunique():,}"
-        if not annual.empty else "0"
-    )
-
-    b.metric(
-        "연간 원본 행",
-        f"{len(raw_annual):,}"
-    )
-
-    c.metric(
-        "분기 종목 수",
-        f"{quarterly['종목코드'].nunique():,}"
-        if not quarterly.empty else "0"
-    )
-
-    d.metric(
-        "API 오류",
-        f"{len(errors) + len(quarterly_errors):,}"
-    )
-
-    st.write(
-        "최근 수집 상태:",
-        info.get("status", "정보 없음")
-    )
-
-    st.write(
-        "수집 완료 시간:",
-        format_time(info.get("completed_at"))
-    )
-
-
-# =========================================================
-# 14. KPI
-# =========================================================
-
-st.divider()
-
-st.subheader("📊 시장 성장성 현황")
-
-filtered_annual = apply_filter(
-    annual_summary,
-    search_name,
-    market
-)
-
-filtered_quarterly = apply_filter(
-    quarterly_summary,
-    search_name,
-    market
-)
-
-filtered_turnaround = apply_filter(
-    turnaround,
-    search_name,
-    market
-)
-
-filtered_growth = apply_filter(
-    growth,
-    search_name,
-    market
-)
-
-k1, k2, k3, k4 = st.columns(4)
-
-k1.metric(
-    "연간 분석 종목",
-    f"{len(filtered_annual):,}개"
-)
-
-k2.metric(
-    "분기 분석 종목",
-    f"{len(filtered_quarterly):,}개"
-)
-
-k3.metric(
-    "턴어라운드",
-    f"{len(filtered_turnaround):,}개"
-)
-
-k4.metric(
-    "매출·영업이익 동시 성장",
-    f"{int(filtered_growth['고성장 조건'].sum()):,}개"
-    if not filtered_growth.empty else "0개"
-)
-
-
-# =========================================================
-# 15. 탭 구성
-# =========================================================
-
-tabs = st.tabs([
-    "📅 연간 분석",
-    "📆 분기 분석",
-    "🚀 성장주 발굴",
-    "🔄 턴어라운드",
-    "🏆 TOP 20",
-    "🔍 종목 상세",
-    "⚙️ 데이터 관리"
-])
-
-
-# =========================================================
-# TAB 1. 연간 분석
-# =========================================================
-
-with tabs[0]:
-
-    st.subheader("📅 종목별 연간 재무 분석")
-
-    st.caption(
-        "종목별 1행으로 표시합니다. "
-        "연도별 상세 데이터는 아래에서 별도로 확인할 수 있습니다."
-    )
-
-    if filtered_annual.empty:
-
-        st.warning("연간 재무 데이터가 없습니다.")
-
-    else:
-
-        sort_column = st.selectbox(
-            "정렬 기준",
-            [
-                "최근 매출(억원)",
-                "최근 영업이익(억원)",
-                "최근 매출 증가율(%)",
-                "최근 영업이익 증가율(%)",
-                "3년 누적 매출 증가율(%)"
-            ],
-            key="annual_sort"
-        )
-
-        view = safe_sort(
-            filtered_annual,
-            sort_column
-        )
-
-        st.metric(
-            "조회 종목 수",
-            f"{view['종목코드'].nunique():,}개"
-        )
-
-        st.dataframe(
-            view,
-            use_container_width=True,
-            hide_index=True,
-            height=550
-        )
-
-        st.download_button(
-            "📥 종목별 연간 요약 다운로드",
-            view.to_csv(
-                index=False,
-                encoding="utf-8-sig"
-            ),
-            "연간_종목별_요약.csv",
-            "text/csv"
-        )
-
-        st.divider()
-
-        st.subheader("연도별 원본 재무 데이터")
-
-        detail = annual[
-            annual["종목코드"].isin(
-                view["종목코드"]
-            )
-        ].copy()
-
-        st.dataframe(
-            detail,
-            use_container_width=True,
-            hide_index=True,
-            height=450
-        )
-
-        st.download_button(
-            "📥 연간 전체 데이터 다운로드",
-            detail.to_csv(
-                index=False,
-                encoding="utf-8-sig"
-            ),
-            "연간_전체_재무정보.csv",
-            "text/csv"
-        )
-
-
-# =========================================================
-# TAB 2. 분기 분석
-# =========================================================
-
-with tabs[1]:
-
-    st.subheader("📆 분기별 재무 분석")
-
-    if filtered_quarterly.empty:
-
-        st.warning(
-            "분기 데이터가 없거나 검색 결과가 없습니다."
-        )
-
-    else:
-
-        years = sorted(
-            filtered_quarterly["연도"].unique(),
-            reverse=True
-        )
-
-        selected_year = st.selectbox(
-            "사업연도",
-            ["전체"] + [str(y) for y in years]
-        )
-
-        view = filtered_quarterly.copy()
-
-        if selected_year != "전체":
-            view = view[
-                view["연도"] == int(selected_year)
-            ]
-
-        q1, q2, q3 = st.columns(3)
-
-        q1.metric(
-            "분기 데이터",
-            f"{len(view):,}건"
-        )
-
-        q2.metric(
-            "매출 증가 기업",
-            f"{(view['매출 증가율(%)'] > 0).sum():,}건"
-        )
-
-        q3.metric(
-            "영업이익 흑자",
-            f"{(view['영업이익(억원)'] > 0).sum():,}건"
-        )
-
-        st.dataframe(
-            view.sort_values(
-                ["연도", "분기"],
-                ascending=False
-            ),
-            use_container_width=True,
-            hide_index=True,
-            height=500
-        )
-
-        st.download_button(
-            "📥 분기 재무 다운로드",
-            view.to_csv(
-                index=False,
-                encoding="utf-8-sig"
-            ),
-            "분기_재무정보.csv",
-            "text/csv"
-        )
-
-
-# =========================================================
-# TAB 3. 성장주 발굴
-# =========================================================
-
-with tabs[2]:
-
-    st.subheader("🚀 성장 기업 발굴")
-
-    st.caption(
-        "최근 3개 관측 연도의 매출이 연속 증가하고 "
-        "3개 연도 모두 영업이익 흑자인 기업을 표시합니다."
-    )
-
-    candidates = filtered_annual[
-        filtered_annual["3년 연속 매출 증가"]
-        & filtered_annual["최근 3년 영업이익 흑자"]
-    ].copy() if not filtered_annual.empty else empty_df()
-
-    if candidates.empty:
-
-        st.info(
-            "현재 조건을 충족하는 기업이 없습니다."
-        )
-
-    else:
-
-        candidates = safe_sort(
-            candidates,
-            "3년 누적 매출 증가율(%)"
-        )
-
-        st.metric(
-            "성장 조건 충족 기업",
-            f"{len(candidates):,}개"
-        )
-
-        st.dataframe(
-            candidates,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.download_button(
-            "📥 성장주 다운로드",
-            candidates.to_csv(
-                index=False,
-                encoding="utf-8-sig"
-            ),
-            "성장주.csv",
-            "text/csv"
-        )
-
-    st.divider()
-
-    st.subheader("매출·영업이익 동시 성장")
-
-    high_growth = filtered_growth[
-        filtered_growth["고성장 조건"]
-    ].copy() if not filtered_growth.empty else empty_df()
-
-    if high_growth.empty:
-
-        st.info("동시 성장 기업이 없습니다.")
-
-    else:
-
-        high_growth = safe_sort(
-            high_growth,
-            "최근 영업이익 증가율(%)"
-        )
-
-        st.dataframe(
-            high_growth,
-            use_container_width=True,
-            hide_index=True
-        )
-
-
-# =========================================================
-# TAB 4. 턴어라운드
-# =========================================================
-
-with tabs[3]:
-
-    st.subheader("🔄 흑자 전환 기업")
-
-    st.caption(
-        "가장 최근 관측 연도 영업이익이 전년도 적자에서 "
-        "흑자로 전환된 기업입니다."
-    )
-
-    if filtered_turnaround.empty:
-
-        st.info("흑자 전환 기업이 없습니다.")
-
-    else:
-
-        st.dataframe(
-            filtered_turnaround,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.download_button(
-            "📥 턴어라운드 다운로드",
-            filtered_turnaround.to_csv(
-                index=False,
-                encoding="utf-8-sig"
-            ),
-            "턴어라운드.csv",
-            "text/csv"
-        )
-
-
-# =========================================================
-# TAB 5. TOP 20
-# =========================================================
-
-with tabs[4]:
-
-    st.subheader("🏆 성장률 TOP 20")
-
-    mode = st.selectbox(
-        "분석 기준",
-        [
-            "연간 매출 증가율",
-            "3년 누적 매출 증가율",
-            "연간 영업이익 증가율",
-            "분기 매출 증가율",
-            "분기 영업이익 증가율"
-        ]
-    )
-
-    source = empty_df()
-    column = None
-
-    if mode == "연간 매출 증가율":
-
-        source = filtered_annual.copy()
-        column = "최근 매출 증가율(%)"
-
-    elif mode == "3년 누적 매출 증가율":
-
-        source = filtered_annual.copy()
-        column = "3년 누적 매출 증가율(%)"
-
-    elif mode == "연간 영업이익 증가율":
-
-        source = filtered_annual.copy()
-        column = "최근 영업이익 증가율(%)"
-
-    elif mode == "분기 매출 증가율":
-
-        source = filtered_quarterly.copy()
-        column = "매출 증가율(%)"
-
-    elif mode == "분기 영업이익 증가율":
-
-        source = filtered_quarterly.copy()
-        column = "영업이익 증가율(%)"
-
-    if not source.empty and column in source.columns:
-
-        source = safe_sort(source, column).dropna(
-            subset=[column]
-        ).head(20)
-
-        if not source.empty:
-
-            chart = source[
-                ["종목명", column]
-            ].copy()
-
-            chart = chart.set_index("종목명")
-
-            st.bar_chart(
-                chart.sort_values(
-                    column,
-                    ascending=True
-                ),
-                horizontal=True
-            )
-
-            st.dataframe(
-                source,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.download_button(
-                "📥 TOP 20 다운로드",
-                source.to_csv(
-                    index=False,
-                    encoding="utf-8-sig"
-                ),
-                "성장률_TOP20.csv",
-                "text/csv"
-            )
-
-    else:
-
-        st.info("해당 기준의 데이터가 없습니다.")
-
-
-# =========================================================
-# TAB 6. 종목 상세
-# =========================================================
-
-with tabs[5]:
-
-    st.subheader("🔍 종목별 재무 상세 분석")
-
-    names = {}
-
-    for source in [annual, quarterly]:
-
-        if not source.empty:
-
-            for _, row in source.iterrows():
-
-                names[row["종목코드"]] = row["종목명"]
-
-    if not names:
-
-        st.info("상세 분석 데이터가 없습니다.")
-
-    else:
-
-        codes = sorted(
-            names.keys(),
-            key=lambda x: names[x]
-        )
-
-        selected_code = st.selectbox(
-            "종목 선택",
-            codes,
-            format_func=lambda x: (
-                f"{names[x]} ({x})"
-            )
-        )
-
-        company_annual = annual[
-            annual["종목코드"] == selected_code
-        ].sort_values("연도")
-
-        company_quarterly = quarterly[
-            quarterly["종목코드"] == selected_code
-        ].sort_values(["연도", "분기"])
-
-        st.markdown(
-            f"### {names[selected_code]}"
-        )
-
-        st.caption(
-            f"종목코드: {selected_code}"
-        )
-
-        if not company_annual.empty:
-
-            st.markdown("#### 📅 연간 매출 및 영업이익")
-
-            chart = company_annual[
-                [
-                    "연도",
-                    "매출(억원)",
-                    "영업이익(억원)"
-                ]
-            ].copy()
-
-            chart = chart.set_index("연도")
-
-            st.line_chart(chart)
-
-            st.dataframe(
-                company_annual,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        if not company_quarterly.empty:
-
-            st.markdown("#### 📆 분기별 매출 및 영업이익")
-
-            company_quarterly = company_quarterly.copy()
-
-            company_quarterly["분기명"] = (
-                company_quarterly["연도"].astype(str)
-                + " Q"
-                + company_quarterly["분기"].astype(str)
-            )
-
-            chart = company_quarterly[
-                [
-                    "분기명",
-                    "매출(억원)",
-                    "영업이익(억원)"
-                ]
-            ].set_index("분기명")
-
-            st.line_chart(chart)
-
-            st.dataframe(
-                company_quarterly,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        if company_annual.empty and company_quarterly.empty:
-
-            st.info("해당 종목의 재무 데이터가 없습니다.")
-
-
-# =========================================================
-# TAB 7. 데이터 관리
-# =========================================================
-
-with tabs[6]:
-
-    st.subheader("⚙️ 데이터 관리 및 검증")
-
-    d1, d2, d3, d4 = st.columns(4)
-
-    d1.metric("연간 원본 행", f"{len(raw_annual):,}")
-
-    d2.metric("연간 정규화 행", f"{len(annual):,}")
-
-    d3.metric("분기 데이터 행", f"{len(quarterly):,}")
-
-    d4.metric(
-        "연간 중복 종목 수",
-        f"{annual['종목코드'].duplicated().sum():,}"
-        if not annual.empty else "0"
-    )
-
-    st.divider()
-
-    st.markdown("#### 📋 실행 정보")
-
-    if info:
-        st.json(info)
-    else:
-        st.info("실행 정보가 없습니다.")
-
-    st.markdown("#### 📋 연간 API 오류")
-
-    if not errors.empty:
-
-        st.dataframe(
-            errors,
-            use_container_width=True,
-            hide_index=True
-        )
-
-    else:
-
-        st.success("연간 API 오류가 없습니다.")
-
-    st.markdown("#### 📋 분기 API 오류")
-
-    if not quarterly_errors.empty:
-
-        st.dataframe(
-            quarterly_errors,
-            use_container_width=True,
-            hide_index=True
-        )
-
-    else:
-
-        st.info("분기 오류 데이터가 없습니다.")
-
-    st.divider()
-
-    st.markdown("#### 📁 파일 상태")
-
-    for path in [
-        ANNUAL_FILE,
-        QUARTERLY_FILE,
-        INFO_FILE,
-        ERROR_FILE,
-        QUARTERLY_ERROR_FILE
-    ]:
-
-        if path.exists():
-
-            st.write(
-                f"🟢 {path.name} "
-                f"({path.stat().st_size:,} bytes)"
-            )
+            actual_amount = current_amount
 
         else:
 
-            st.write(
-                f"⚪ {path.name} - 미생성"
-            )
+            if previous is None:
+                previous = current
+                continue
 
+            previous_amount = float(previous["원본금액"])
 
-# =========================================================
-# 16. 하단 안내
-# =========================================================
+            actual_amount = current_amount - previous_amount
 
-st.divider()
+        record = current.to_dict()
 
-st.caption(
-    "데이터 출처: 기존 수집 프로그램에서 생성한 CSV 파일"
+        record["분기"] = quarter
+        record["분기번호"] = quarter
+        record["원본금액"] = actual_amount
+
+        record["금액(억원)"] = (
+            actual_amount / AMOUNT_DIVISOR
+        )
+
+        record["데이터구분"] = "실제분기"
+        record["누적금액"] = current_amount
+
+        record["계산방식"] = (
+            "1분기 누적"
+            if quarter == 1
+            else "당기 누적 - 직전 누적"
+        )
+
+        output.append(record)
+
+        previous = current
+
+result = pd.DataFrame(output)
+
+if not result.empty:
+
+    result = result.sort_values(
+        ["종목코드", "연도", "분기번호", "항목"]
+    )
+
+save_records(
+    result,
+    RESULT_DIR / "latest_quarterly.csv"
 )
 
-st.caption(
-    "연간 성장 조건: 최근 3개 관측 연도 매출 증가 및 영업이익 흑자"
+log(f"실제 분기 실적 계산 완료: {len(result):,}행")
+
+return result
+
+============================================================
+
+24. 데이터 검증
+
+============================================================
+
+def validate_financial_data():
+
+log("재무 데이터 검증 시작")
+
+reports = []
+
+for name, filename in (
+    ("annual", "latest.csv"),
+    ("quarterly", "latest_quarterly.csv"),
+):
+
+    df = read_csv_safe(RESULT_DIR / filename)
+
+    if df.empty:
+        continue
+
+    amount = pd.to_numeric(
+        df["원본금액"],
+        errors="coerce"
+    )
+
+    duplicate_keys = [
+        "종목코드",
+        "연도",
+        "항목",
+        "재무제표",
+    ]
+
+    if name == "quarterly" and "분기번호" in df.columns:
+        duplicate_keys.append("분기번호")
+
+    reports.append({
+        "dataset": name,
+        "rows": len(df),
+        "missing_amount": int(amount.isna().sum()),
+        "negative_amount": int((amount < 0).sum()),
+        "duplicate_rows": int(
+            df.duplicated(
+                subset=duplicate_keys,
+                keep=False
+            ).sum()
+        ),
+    })
+
+validation = pd.DataFrame(reports)
+
+save_records(
+    validation,
+    RESULT_DIR / "data_validation.csv"
 )
 
-st.caption(
-    "분기 성장률: 전년 동기 대비(YoY)"
+log("재무 데이터 검증 완료")
+
+return validation
+
+============================================================
+
+25. 실행 정보
+
+============================================================
+
+def save_run_info(stocks, end_year, market, quarterly, years):
+
+linked = (
+    stocks["dart_linked"]
+    .astype(str)
+    .str.lower()
+    .isin(["true", "1"])
+    if "dart_linked" in stocks.columns
+    else pd.Series(False, index=stocks.index)
 )
 
-st.caption(
-    "본 대시보드는 투자 참고용이며 매수 추천이 아닙니다."
+info = {
+    "project": "Korea Stock Screener 5.0",
+    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    "end_year": end_year,
+    "market": market,
+    "total_stocks": len(stocks),
+    "dart_linked": int(linked.sum()),
+    "dart_unlinked": int((~linked).sum()),
+    "quarterly": quarterly,
+    "quarterly_years": years,
+    "krx_api": KRX_API_URL,
+}
+
+path = RESULT_DIR / "run_info.json"
+temporary = path.with_suffix(".tmp")
+
+temporary.write_text(
+    json.dumps(info, ensure_ascii=False, indent=2),
+    encoding="utf-8"
 )
 
-st.caption(
-    f"화면 갱신 시간: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+temporary.replace(path)
+
+============================================================
+
+26. 결과 통합
+
+============================================================
+
+def build_results():
+
+log("=" * 60)
+log("전체 결과 통합 시작")
+log("=" * 60)
+
+annual = build_annual_results()
+
+quarterly = convert_cumulative_to_quarterly()
+
+validation = validate_financial_data()
+
+log("=" * 60)
+log("결과 통합 완료")
+log(f"연간 데이터: {len(annual):,}행")
+log(f"분기 데이터: {len(quarterly):,}행")
+log("=" * 60)
+
+return annual, quarterly, validation
+
+============================================================
+
+27. API 설정 확인
+
+============================================================
+
+def validate_api_settings():
+
+missing = []
+
+if not KRX_KEY:
+    missing.append("KRX_API_KEY")
+
+if not DART_API_KEY:
+    missing.append("DART_API_KEY")
+
+if missing:
+
+    raise FatalAPIError(
+        ".env API 인증키 누락: "
+        + ", ".join(missing)
+    )
+
+log(".env 설정 확인 완료")
+log("KRX API 인증키: 설정됨")
+log("DART API 인증키: 설정됨")
+
+============================================================
+
+28. CLI
+
+============================================================
+
+def parse_args():
+
+parser = argparse.ArgumentParser(
+    description="Korea Stock Screener 5.0"
 )
+
+parser.add_argument(
+    "--end-year",
+    type=int,
+    default=date.today().year
+)
+
+parser.add_argument(
+    "--market",
+    choices=MARKETS,
+    default="ALL"
+)
+
+parser.add_argument(
+    "--quarterly",
+    action="store_true"
+)
+
+parser.add_argument(
+    "--quarterly-years",
+    default="2024,2025"
+)
+
+parser.add_argument(
+    "--resume",
+    action="store_true"
+)
+
+parser.add_argument(
+    "--refresh-corp",
+    action="store_true"
+)
+
+parser.add_argument(
+    "--build-only",
+    action="store_true"
+)
+
+parser.add_argument(
+    "--skip-annual",
+    action="store_true"
+)
+
+parser.add_argument(
+    "--skip-quarterly",
+    action="store_true"
+)
+
+return parser.parse_args()
+
+============================================================
+
+29. 메인
+
+============================================================
+
+def main():
+
+args = parse_args()
+
+if args.build_only:
+
+    build_results()
+
+    return
+
+validate_api_settings()
+
+if args.end_year < 2000:
+    raise ValueError("종료 연도가 잘못되었습니다.")
+
+try:
+
+    years = [
+        int(value.strip())
+        for value in args.quarterly_years.split(",")
+    ]
+
+except ValueError as error:
+
+    raise ValueError(
+        "분기 연도 형식이 잘못되었습니다."
+    ) from error
+
+if len(years) != 2:
+    raise ValueError("분기 연도는 두 개를 입력해야 합니다.")
+
+if years[0] >= years[1]:
+    raise ValueError("분기 연도는 과거부터 입력해야 합니다.")
+
+if min(years) < 2000:
+    raise ValueError("분기 연도가 잘못되었습니다.")
+
+log("=" * 60)
+log("Korea Stock Screener 5.0 시작")
+log("=" * 60)
+
+log("1. KRX 상장종목 수집")
+
+stocks = get_krx_stocks()
+
+log("2. DART 기업코드 매칭")
+
+stocks = merge_dart_codes(
+    stocks,
+    force_refresh=args.refresh_corp
+)
+
+save_run_info(
+    stocks,
+    args.end_year,
+    args.market,
+    args.quarterly,
+    years
+)
+
+if not args.skip_annual:
+
+    log("3. 연간 재무정보 수집")
+
+    run_annual(
+        stocks,
+        args.end_year,
+        args.market,
+        args.resume
+    )
+
+if args.quarterly and not args.skip_quarterly:
+
+    log("4. 분기 재무정보 수집")
+
+    run_quarterly(
+        stocks,
+        years,
+        args.market,
+        args.resume
+    )
+
+log("5. 결과 통합")
+
+build_results()
+
+log("=" * 60)
+log("Korea Stock Screener 5.0 완료")
+log("=" * 60)
+
+============================================================
+
+30. 프로그램 실행
+
+============================================================
+
+if name == "main":
+
+try:
+
+    main()
+
+except KeyboardInterrupt:
+
+    log("사용자 중단")
+
+    sys.exit(130)
+
+except Exception as error:
+
+    log(
+        "실행 오류: "
+        + clean_error(error, DART_API_KEY)
+    )
+
+    sys.exit(1)
