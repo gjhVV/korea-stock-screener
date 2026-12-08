@@ -1,3 +1,4 @@
+
 name: Korea Stock Screener
 
 on:
@@ -21,41 +22,38 @@ on:
           - ALL
           - KOSPI
           - KOSDAQ
+          - KONEX
         default: ALL
 
       end_year:
-        description: "연간 검색 종료 연도"
+        description: "연간 종료 연도"
         required: true
         type: string
         default: "2025"
 
       quarterly_years:
-        description: "분기 비교 연도"
+        description: "분기 검색 연도"
         required: true
         type: string
         default: "2024,2025"
 
       resume:
-        description: "기존 체크포인트 사용"
+        description: "체크포인트 사용"
         required: true
         type: boolean
         default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: korea-stock-screener
+  cancel-in-progress: false
 
 jobs:
   screening:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-
-    permissions:
-      contents: write
-
-    concurrency:
-      group: korea-stock-screener
-      cancel-in-progress: false
-
-    defaults:
-      run:
-        shell: bash
 
     steps:
       - name: 저장소 체크아웃
@@ -73,68 +71,35 @@ jobs:
       - name: 패키지 설치
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          pip install -r requirements.txt
 
-      - name: 프로젝트 파일 확인
+      - name: 문법 검사
         run: |
-          if [ ! -f worker.py ]; then
-            echo "::error::worker.py 파일이 없습니다."
-            exit 1
-          fi
-
           python -m py_compile worker.py
-          echo "Python 문법 검사 완료"
+          python -m py_compile app.py
 
-      - name: API 인증키 확인
-        id: api_check
+      - name: 인증키 검증
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
-          if [ -z "$FIN_API_KEY" ]; then
-            echo "::error::FIN_API_KEY가 없습니다."
+          test -n "$FIN_API_KEY" || {
+            echo "::error::FIN_API_KEY 누락"
             exit 1
-          fi
+          }
 
-          if [ -z "$KRX_API_KEY" ]; then
-            echo "::error::KRX_API_KEY가 없습니다."
+          test -n "$KRX_API_KEY" || {
+            echo "::error::KRX_API_KEY 누락"
             exit 1
-          fi
+          }
 
-          if [ -n "$DART_API_KEY" ]; then
-            echo "dart_available=true" >> "$GITHUB_OUTPUT"
-            echo "DART API 키가 설정되어 있습니다."
-          else
-            echo "dart_available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::DART API 키가 없습니다. 분기 검색은 건너뜁니다."
-          fi
-
-      - name: 실행 옵션 검증
-        env:
-          END_YEAR: ${{ inputs.end_year }}
-          QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
+      - name: 기존 결과 및 체크포인트 유지
         run: |
-          if [[ ! "$END_YEAR" =~ ^[0-9]{4}$ ]]; then
-            echo "::error::종료 연도 형식이 잘못되었습니다."
-            exit 1
-          fi
-
-          if [[ ! "$QUARTERLY_YEARS" =~ ^[0-9]{4},[0-9]{4}$ ]]; then
-            echo "::error::분기 연도는 2024,2025 형식이어야 합니다."
-            exit 1
-          fi
-
-          OLD_YEAR="${QUARTERLY_YEARS%,*}"
-          NEW_YEAR="${QUARTERLY_YEARS#*,}"
-
-          if (( OLD_YEAR >= NEW_YEAR )); then
-            echo "::error::과거 연도부터 입력해야 합니다."
-            exit 1
-          fi
+          mkdir -p results/checkpoints
 
       - name: 연간 검색
-        if: inputs.mode == 'annual' || inputs.mode == 'all'
+        if: inputs.mode == 'all' || inputs.mode == 'annual'
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
@@ -154,7 +119,7 @@ jobs:
             "${ARGS[@]}"
 
       - name: 분기 검색
-        if: (inputs.mode == 'quarterly' || inputs.mode == 'all') && steps.api_check.outputs.dart_available == 'true'
+        if: inputs.mode == 'all' || inputs.mode == 'quarterly'
         env:
           FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
@@ -163,6 +128,11 @@ jobs:
           QUARTERLY_YEARS: ${{ inputs.quarterly_years }}
           RESUME: ${{ inputs.resume }}
         run: |
+          if [ -z "$DART_API_KEY" ]; then
+            echo "::warning::DART_API_KEY 누락"
+            exit 1
+          fi
+
           ARGS=()
 
           if [ "$RESUME" = "true" ]; then
@@ -175,40 +145,57 @@ jobs:
             --quarterly-years "$QUARTERLY_YEARS" \
             "${ARGS[@]}"
 
-      - name: DART 분기 검색 건너뛰기
-        if: (inputs.mode == 'all' || inputs.mode == 'quarterly') && steps.api_check.outputs.dart_available != 'true'
-        run: |
-          echo "::notice::DART API 승인이 완료되지 않아 분기 검색을 건너뜁니다."
-          echo "연간 검색 결과는 유지됩니다."
-
       - name: 통합 결과 생성
         if: success()
+        env:
+          FIN_API_KEY: ${{ secrets.FIN_API_KEY }}
+          KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
         run: |
           python worker.py --build-only
 
-      - name: 결과 파일 확인
+      - name: 결과 검증
         if: always()
         run: |
-          if [ -d results ]; then
-            find results -maxdepth 3 -type f -print
-          else
-            echo "::warning::results 디렉터리가 없습니다."
-          fi
+          python - <<'PY'
+          from pathlib import Path
+          import pandas as pd
 
-      - name: 결과 아티팩트 저장
+          files = [
+              "results/latest.csv",
+              "results/latest_quarterly.csv"
+          ]
+
+          for filename in files:
+              path = Path(filename)
+
+              if not path.exists():
+                  print(f"NOTICE: {filename} 없음")
+                  continue
+
+              df = pd.read_csv(path)
+
+              print(
+                  f"{filename}: "
+                  f"{len(df):,}행, "
+                  f"{len(df.columns)}개 컬럼"
+              )
+          PY
+
+      - name: 실행 결과 아티팩트
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stock-screening-results-${{ github.run_number }}
+          name: stock-results-${{ github.run_number }}
           path: results/
           if-no-files-found: warn
           retention-days: 30
 
-      - name: GitHub 저장소에 결과 반영
+      - name: Git 결과 저장
         if: success()
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add results/
 
@@ -216,5 +203,5 @@ jobs:
             git commit -m "Update stock screening results"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           else
-            echo "저장할 변경 사항이 없습니다."
+            echo "변경 사항 없음"
           fi
